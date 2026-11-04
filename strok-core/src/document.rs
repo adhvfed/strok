@@ -191,13 +191,18 @@ impl Document {
             return Err(StrokError::ParseError("empty node list".to_string()));
         }
 
+        // Validate the whole batch before allocating anything. Checking only the
+        // current document lets duplicate ids inside one snippet overwrite its index.
+        let mut reserved = self.id_index.clone();
+        let index_key_for = |index: usize, id: &str| match (index, scope) {
+            (0, _) | (_, None) => id.to_string(),
+            (_, Some(scope)) => format!("{scope}/{id}"),
+        };
         for (i, node) in nodes.iter().enumerate() {
             if !node.id.is_empty() {
-                let index_key = match scope {
-                    Some(s) if i != 0 => format!("{}/{}", s, node.id),
-                    _ => node.id.clone(),
-                };
-                id::validate_id(&index_key, &self.id_index)?;
+                let index_key = index_key_for(i, &node.id);
+                id::validate_id(&index_key, &reserved)?;
+                reserved.insert(index_key, NodeId(i as u32));
             }
         }
 
@@ -205,7 +210,14 @@ impl Document {
 
         for (i, parsed) in nodes.iter().enumerate() {
             let node_id_str = if parsed.id.is_empty() {
-                id::generate_id(&self.id_index)
+                loop {
+                    let generated = id::generate_id(&reserved);
+                    let key = index_key_for(i, &generated);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = reserved.entry(key) {
+                        entry.insert(NodeId(i as u32));
+                        break generated;
+                    }
+                }
             } else {
                 parsed.id.clone()
             };
@@ -218,10 +230,7 @@ impl Document {
             let nid = self.arena.alloc(node);
             let id_str = self.arena.get(nid)?.id.clone();
 
-            let index_key = match scope {
-                Some(s) if i != 0 => format!("{}/{}", s, id_str),
-                _ => id_str,
-            };
+            let index_key = index_key_for(i, &id_str);
             self.id_index.insert(index_key, nid);
             index_map[i] = Some(nid);
         }
@@ -287,12 +296,22 @@ impl Document {
     }
 
     pub fn replace_svg(&mut self, name: &str, svg: &str) -> Result<String> {
+        // Parsing and id validation can fail after the old subtree is removed.
+        // Stage the replacement so every failure preserves the document and history.
+        let mut updated = self.clone();
+        let final_id = updated.replace_svg_in_place(name, svg)?;
+        *self = updated;
+        Ok(final_id)
+    }
+
+    fn replace_svg_in_place(&mut self, name: &str, svg: &str) -> Result<String> {
         if name == "root" {
             return Err(StrokError::InvalidOperation(
                 "cannot replace root node".to_string(),
             ));
         }
         let old_nid = self.resolve_id(name)?;
+        let old_id = self.arena.get(old_nid)?.id.clone();
         let parent_id = self
             .arena
             .get(old_nid)?
@@ -315,7 +334,7 @@ impl Document {
 
         let mut nodes = crate::parse::parse_snippet(svg)?;
         if nodes[0].id.is_empty() {
-            nodes[0].id = name.to_string();
+            nodes[0].id = old_id;
         }
 
         let new_nid = self.alloc_parsed_tree(&nodes)?;

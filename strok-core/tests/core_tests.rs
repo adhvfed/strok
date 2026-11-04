@@ -103,6 +103,86 @@ fn duplicate_id_fails() {
 }
 
 #[test]
+fn duplicate_ids_inside_one_snippet_leave_document_unchanged() {
+    let mut doc = Document::new(400.0, 300.0);
+    let before = bincode::serialize(&doc).unwrap();
+    assert!(doc
+        .append_svg(
+            "root",
+            r#"<g id="group"><rect id="same"/><circle id="same"/></g>"#
+        )
+        .is_err());
+    assert_eq!(bincode::serialize(&doc).unwrap(), before);
+}
+
+#[test]
+fn failed_replacement_preserves_original_tree_index_and_history() {
+    for replacement in [r#"<unsupported/>"#, r#"<rect id="taken"/>"#, r#"<rect>"#] {
+        let mut doc = Document::new(400.0, 300.0);
+        doc.append_svg(
+            "root",
+            r#"<g id="original"><rect id="child" fill="red"/></g>"#,
+        )
+        .unwrap();
+        doc.append_svg("root", r#"<rect id="taken"/>"#).unwrap();
+        let before = bincode::serialize(&doc).unwrap();
+        assert!(doc.replace_svg("original", replacement).is_err());
+        assert_eq!(bincode::serialize(&doc).unwrap(), before, "{replacement}");
+    }
+}
+
+#[test]
+fn replacement_can_reuse_ids_from_replaced_subtree() {
+    let mut doc = Document::new(400.0, 300.0);
+    doc.append_svg("root", r#"<g id="original"><rect id="child"/></g>"#)
+        .unwrap();
+    doc.replace_svg("original", r#"<g id="original"><circle id="child"/></g>"#)
+        .unwrap();
+    assert_eq!(
+        doc.find_by_id("child").unwrap().kind,
+        strok_core::node::NodeKind::Circle
+    );
+}
+
+#[test]
+fn replacement_via_path_keeps_the_nodes_own_id() {
+    let mut doc = Document::new(400.0, 300.0);
+    doc.append_svg("root", r#"<g id="group"><rect id="child"/></g>"#)
+        .unwrap();
+    assert_eq!(
+        doc.replace_svg("group/child", "<circle/>").unwrap(),
+        "child"
+    );
+    assert_eq!(doc.find_by_id("group/child").unwrap().id, "child");
+    assert_eq!(
+        doc.find_by_id("child").unwrap().kind,
+        strok_core::node::NodeKind::Circle
+    );
+}
+
+#[test]
+fn reparent_rejects_cycles_without_detaching_anything() {
+    for (node, parent) in [("group", "group"), ("group", "child"), ("root", "child")] {
+        let mut doc = Document::new(400.0, 300.0);
+        doc.append_svg("root", r#"<g id="group"><g id="child"/></g>"#)
+            .unwrap();
+        let before = bincode::serialize(&doc).unwrap();
+        assert!(doc.reparent(node, parent, None).is_err());
+        assert_eq!(bincode::serialize(&doc).unwrap(), before);
+    }
+}
+
+#[test]
+fn arena_reparent_checks_destination_before_detaching() {
+    let mut doc = Document::new(400.0, 300.0);
+    doc.append_svg("root", r#"<rect id="item"/>"#).unwrap();
+    let before = bincode::serialize(&doc).unwrap();
+    let item = doc.resolve_id("item").unwrap();
+    assert!(doc.arena.reparent(item, NodeId(u32::MAX), None).is_err());
+    assert_eq!(bincode::serialize(&doc).unwrap(), before);
+}
+
+#[test]
 fn remove_node() {
     let mut doc = Document::new(400.0, 300.0);
     doc.append_svg("root", r#"<rect id="bg" width="400" height="300"/>"#)

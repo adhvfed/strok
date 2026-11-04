@@ -115,6 +115,18 @@ impl Arena {
         new_parent_id: NodeId,
         index: Option<usize>,
     ) -> Result<()> {
+        // Check the complete destination chain before changing either side.
+        // Self/descendant parenting would detach the subtree into an unreachable cycle.
+        self.get(node_id)?;
+        let mut ancestor = Some(new_parent_id);
+        while let Some(id) = ancestor {
+            if id == node_id {
+                return Err(StrokError::InvalidOperation(
+                    "cannot move a node into itself or one of its descendants".to_string(),
+                ));
+            }
+            ancestor = self.get(id)?.parent;
+        }
         self.detach(node_id)?;
         match index {
             Some(i) => self.insert_child(new_parent_id, i, node_id),
