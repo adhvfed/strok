@@ -167,7 +167,14 @@ const KNOWN_FUNCS: &[&str] = &[
     "ease_in_quad",
     "ease_out_quad",
     "ease_in_out_quad",
+    "ease_in_cubic",
+    "ease_out_cubic",
+    "ease_in_out_cubic",
+    "ease_in_sine",
+    "ease_out_sine",
+    "ease_in_out_sine",
     "ease_out_back",
+    "ease_in_out_back",
     "ease_out_bounce",
     "ease_out_elastic",
     "spring",
@@ -523,9 +530,37 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64> {
             arity(1)?;
             Ok(Easing::InOutQuad.eval(args[0]))
         }
+        "ease_in_cubic" => {
+            arity(1)?;
+            Ok(Easing::InCubic.eval(args[0]))
+        }
+        "ease_out_cubic" => {
+            arity(1)?;
+            Ok(Easing::OutCubic.eval(args[0]))
+        }
+        "ease_in_out_cubic" => {
+            arity(1)?;
+            Ok(Easing::InOutCubic.eval(args[0]))
+        }
+        "ease_in_sine" => {
+            arity(1)?;
+            Ok(Easing::InSine.eval(args[0]))
+        }
+        "ease_out_sine" => {
+            arity(1)?;
+            Ok(Easing::OutSine.eval(args[0]))
+        }
+        "ease_in_out_sine" => {
+            arity(1)?;
+            Ok(Easing::InOutSine.eval(args[0]))
+        }
         "ease_out_back" => {
             arity(1)?;
             Ok(Easing::OutBack.eval(args[0]))
+        }
+        "ease_in_out_back" => {
+            arity(1)?;
+            Ok(Easing::InOutBack.eval(args[0]))
         }
         "ease_out_bounce" => {
             arity(1)?;
