@@ -1410,3 +1410,98 @@ boolean silhouette op=union
     let err = parse_file(input).unwrap_err().to_string();
     assert!(err.contains("at least two placed operands"), "{err}");
 }
+
+#[test]
+fn parse_gradient_with_token_stops_roundtrips() {
+    let input = "documentsize 100x100
+
+palette
+  sky-top #090e1c
+  sky-low #1a2848
+  glow #ffe4a8
+
+shape sky template=rectangle
+  fill linear(top, bottom, $sky-top, $sky-low 70%, transparent)
+
+shape halo template=ellipse
+  fill radial(center, 60%, $color.glow, transparent)
+
+place p1 shape=sky at=0,0 size=100x100
+place p2 shape=halo at=10,10 size=80x80
+";
+    let scene = parse_file(input).unwrap();
+    let emitted = crate::dsl_emit::emit_scene(&scene);
+    assert!(
+        emitted.contains("linear(top, bottom, $sky-top, $sky-low 70%, transparent)"),
+        "{emitted}"
+    );
+    assert!(
+        emitted.contains("radial(center, 60%, $color.glow, transparent)"),
+        "{emitted}"
+    );
+    let reparsed = parse_file(&emitted).unwrap();
+    assert_eq!(reparsed, scene);
+}
+
+#[test]
+fn hash_comments_without_space_hex_like_words_and_inside_quotes() {
+    let input = "#Brief: leading comment with no space after hash
+#facade: hex-like 6-char comment word at start of line
+documentsize 100x100
+
+shape label template=text
+  content \"Issue #42 (#ff00aa)\"
+  fill #112233 # inline comment after hex
+
+place p shape=label at=10,20
+";
+    let doc = crate::document::Document::load_str(input).unwrap();
+    let scene = doc.scene.as_ref().unwrap();
+    assert_eq!(scene.shapes[0].content(), Some("Issue #42 (#ff00aa)"));
+    assert_eq!(
+        scene.shapes[0].fill(),
+        Some(&Color::Hex("#112233".to_string()))
+    );
+}
+
+#[test]
+fn slash_comments_produce_helpful_diagnostic_across_contexts() {
+    let cases = [
+        "// top-level comment
+documentsize 100x100
+",
+        "documentsize 100x100
+shape s template=rectangle
+  // shape comment
+  fill #112233
+",
+        "documentsize 100x100
+shape s template=rectangle
+place p shape=s at=0,0 size=10x10
+  // place comment
+",
+        "documentsize 100x100
+palette
+  // palette comment
+  ink #112233
+",
+        "documentsize 100x100
+shape s template=rectangle
+repeat i 2
+  // repeat comment
+  place p shape=s at=0,0 size=10x10
+",
+    ];
+    for src in cases {
+        let err = crate::document::Document::load_str(src)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("comments in .strok start with '#', not '//'"),
+            "source:
+{src}
+got:
+{err}"
+        );
+    }
+}

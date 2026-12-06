@@ -441,6 +441,7 @@ fn run() -> Result<()> {
                                     components: vec![],
                                     nodes: vec![],
                                     imported_shape_names: Default::default(),
+                                    repeat_expanded_nodes: Default::default(),
                                 };
                                 let out = dsl_emit::emit_scene(&single_scene);
                                 // Strip documentsize line

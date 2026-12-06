@@ -152,7 +152,7 @@ expression: catalog.to_string_pretty()
         },
         "scheme": {
           "type": "string",
-          "description": "Colorscheme to resolve $tokens with (base palette if omitted)."
+          "description": "Colorscheme to resolve $tokens with (base palette if omitted, or 'default'/'base')."
         }
       },
       "required": []

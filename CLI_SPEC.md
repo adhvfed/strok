@@ -816,7 +816,7 @@ strok -f <file> render [--out <file.png>] [--width <px>] [--height <px>]
 - `--color <hex>`: concrete ink to substitute for `currentColor` when rasterizing
   (default black). Preview a themeable icon light-on-dark with
   `--color '#e6e6e6' --bg '#0d1117'`.
-- `--scheme <name>`: resolve `$token` colors with the named colorscheme (see DSL_SPEC § Colorschemes)
+- `--scheme <name>`: resolve `$token` colors with the named colorscheme (use `default` or `base` to render only the base palette; see DSL_SPEC § Colorschemes)
 - With `--out` set and `--scheme` omitted, renders the base palette to `--out` plus every defined scheme to `<out>-<scheme>.png`
 
 ### `watch`

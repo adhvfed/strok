@@ -312,7 +312,7 @@ pub fn tool_catalog() -> Vec<Json> {
                     ("bg", str_prop("Background color (e.g. #ffffff).")),
                     (
                         "scheme",
-                        str_prop("Colorscheme to resolve $tokens with (base palette if omitted)."),
+                        str_prop("Colorscheme to resolve $tokens with (base palette if omitted, or 'default'/'base')."),
                     ),
                 ],
                 &[],
@@ -1293,6 +1293,27 @@ mod tests {
         ))
         .unwrap();
         assert!(!is_error(&dark), "{dark:?}");
+
+        let default_scheme = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{{"name":"render","arguments":{{"source":"{TOKEN_DOC}","scheme":"default","width":20}}}}}}"#,
+        ))
+        .unwrap();
+        assert!(!is_error(&default_scheme), "{default_scheme:?}");
+        let base_scheme = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{{"name":"render","arguments":{{"source":"{TOKEN_DOC}","scheme":"base","width":20}}}}}}"#,
+        ))
+        .unwrap();
+        assert!(!is_error(&base_scheme), "{base_scheme:?}");
+        assert_eq!(
+            field(&ok, "result"),
+            field(&default_scheme, "result"),
+            "scheme='default' should match base palette render"
+        );
+        assert_eq!(
+            field(&ok, "result"),
+            field(&base_scheme, "result"),
+            "scheme='base' should match base palette render"
+        );
 
         let unknown = call(&format!(
             r#"{{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{{"name":"render","arguments":{{"source":"{TOKEN_DOC}","scheme":"nope"}}}}}}"#,

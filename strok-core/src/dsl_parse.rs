@@ -264,13 +264,27 @@ fn tokenize_lines(input: &str) -> Vec<Line> {
     lines
 }
 
-/// Find the position of a comment start (#) that's not inside a hex color.
+/// Find the position of a comment start (`#`) that is neither inside a
+/// double-quoted string nor a `#rrggbb`/`#rrggbbaa` hex color literal.
 fn find_comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
+    let first_non_ws = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    let mut in_quotes = false;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'#' {
-            // Check if this is a hex color: # followed by hex digits
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes && bytes[i] == b'#' {
+            // A `#` starting a line is always a comment (no DSL statement begins
+            // with a hex color — avoids mistaking `#facade` or `#deadbeef` comments
+            // for color literals).
+            if first_non_ws == Some(i) {
+                return Some(i);
+            }
+            // Check if this is a hex color: # followed by 6 or 8 hex digits.
             let rest = &line[i + 1..];
             let hex_len = rest.chars().take_while(|c| c.is_ascii_hexdigit()).count();
             if hex_len == 6 || hex_len == 8 {
@@ -500,7 +514,13 @@ impl LineParser {
             "group" => {
                 let line = self.advance().clone();
                 let body = self.collect_body(base_indent);
-                let group = parse_group_block(&line, &body, &self.env, &mut scene.shapes)?;
+                let group = parse_group_block(
+                    &line,
+                    &body,
+                    &self.env,
+                    &mut scene.shapes,
+                    &mut scene.repeat_expanded_nodes,
+                )?;
                 scene.nodes.push(SceneNode::Group(group));
             }
             "boolean" => {
@@ -521,7 +541,15 @@ impl LineParser {
                 let body = self.collect_body(base_indent);
                 let mut nodes = Vec::new();
                 let mut shapes = Vec::new();
-                parse_repeat(&line, &body, &self.env, "", &mut nodes, &mut shapes)?;
+                parse_repeat(
+                    &line,
+                    &body,
+                    &self.env,
+                    "",
+                    &mut nodes,
+                    &mut shapes,
+                    &mut scene.repeat_expanded_nodes,
+                )?;
                 scene.nodes.extend(nodes);
                 scene.shapes.extend(shapes);
             }
@@ -564,8 +592,21 @@ impl LineParser {
     }
 }
 
+/// If a line starts with `//`, build a targeted diagnostic reminding the
+/// author that `.strok` comments use `#`, not `//`.
+fn slash_comment_diag(line: &Line) -> Option<Diagnostic> {
+    if line.tokens.first().is_some_and(|t| t.starts_with("//")) {
+        Some(line.diag(0, "comments in .strok start with '#', not '//'"))
+    } else {
+        None
+    }
+}
+
 /// Diagnostic for an unknown top-level keyword, with a "did you mean" hint.
 fn top_level_keyword_diag(line: &Line, keyword: &str) -> Diagnostic {
+    if let Some(d) = slash_comment_diag(line) {
+        return d;
+    }
     let mut d = line.diag(0, format!("unexpected top-level keyword '{}'", keyword));
     if let Some(s) = suggest(keyword, TOP_LEVEL_KEYWORDS) {
         d = d.with_suggestion(s);
@@ -661,6 +702,9 @@ fn parse_shape_line(line: &Line, body: &[Line], env: &Env) -> Result<Shape> {
             "text-anchor" => shape.operations.push(parse_text_anchor(body_line)?),
             "applyeffect" => shape.effects.push(parse_effect(body_line)?),
             _ => {
+                if let Some(d) = slash_comment_diag(body_line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 let mut d =
                     body_line.diag(0, format!("unknown operation '{}' in shape block", keyword));
                 if let Some(s) = suggest(keyword, SHAPE_OPS) {
@@ -1369,6 +1413,7 @@ fn parse_group_block(
     body: &[Line],
     env: &Env,
     out_shapes: &mut Vec<Shape>,
+    repeat_expanded: &mut RepeatProvenance,
 ) -> Result<Group> {
     let mut group = parse_group_header(line, env)?;
     // A top-level (non-repeat) group expands its children with an empty suffix /
@@ -1380,8 +1425,10 @@ fn parse_group_block(
         env,
         suffix: "",
         rename: &empty,
+        in_repeat: false,
         out_nodes: &mut children,
         out_shapes,
+        repeat_expanded,
     };
     expand_nodes(body, &mut context)?;
     group.children = children;
@@ -1438,6 +1485,9 @@ fn parse_boolean_block(line: &Line, body: &[Line], env: &Env) -> Result<Boolean>
             "opacity" => operations.push(parse_opacity(body_line)?),
             "blur" => operations.push(parse_blur(body_line)?),
             keyword => {
+                if let Some(d) = slash_comment_diag(body_line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 return Err(parse_err(
                     body_line,
                     &format!(
@@ -1505,6 +1555,9 @@ fn parse_link_line(line: &Line, body: &[Line]) -> Result<(Link, Shape)> {
             "text-anchor" => operations.push(parse_text_anchor(body_line)?),
             "applyeffect" => effects.push(parse_effect(body_line)?),
             _ => {
+                if let Some(d) = slash_comment_diag(body_line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 return Err(StrokError::ParseError(format!(
                     "unexpected override '{}' in createlink (line {})\n\n\
 Valid overrides: fill  stroke  stroke-width  stroke-linecap  stroke-linejoin\n\
@@ -1559,6 +1612,9 @@ fn parse_use_line(line: &Line) -> Result<Import> {
 fn parse_palette_tokens(body: &[Line]) -> Result<Vec<(String, String)>> {
     let mut tokens = Vec::new();
     for line in body {
+        if let Some(d) = slash_comment_diag(line) {
+            return Err(StrokError::ParseDiagnostics(vec![d]));
+        }
         if line.tokens.len() < 2 {
             return Err(parse_err(
                 line,
@@ -1603,6 +1659,9 @@ fn parse_palette_tokens(body: &[Line]) -> Result<Vec<(String, String)>> {
 fn parse_tokens_body(body: &[Line]) -> Result<Vec<DesignToken>> {
     let mut tokens = Vec::new();
     for line in body {
+        if let Some(d) = slash_comment_diag(line) {
+            return Err(StrokError::ParseDiagnostics(vec![d]));
+        }
         if line.tokens.len() < 2 {
             return Err(parse_err(
                 line,
@@ -1746,7 +1805,14 @@ fn parse_container_body(
                 // Frames/components don't sink createlink shapes; a group here
                 // that produces shapes (createlink) is unsupported.
                 let mut throwaway = Vec::new();
-                let group = parse_group_block(body_line, &sub_body, env, &mut throwaway)?;
+                let mut throwaway_repeats = RepeatProvenance::default();
+                let group = parse_group_block(
+                    body_line,
+                    &sub_body,
+                    env,
+                    &mut throwaway,
+                    &mut throwaway_repeats,
+                )?;
                 if !throwaway.is_empty() {
                     return Err(parse_err(
                         body_line,
@@ -1760,6 +1826,9 @@ fn parse_container_body(
             )?)),
             "instance" => children.push(SceneNode::Instance(parse_instance_line(body_line, env)?)),
             _ => {
+                if let Some(d) = slash_comment_diag(body_line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 return Err(parse_err(
                     body_line,
                     &format!(
@@ -2169,6 +2238,9 @@ fn parse_defaults_body(body: &[Line]) -> Result<Vec<Operation>> {
             "blur" => ops.push(parse_blur(line)?),
             "text-anchor" => ops.push(parse_text_anchor(line)?),
             _ => {
+                if let Some(d) = slash_comment_diag(line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 return Err(StrokError::ParseError(format!(
                     "unexpected '{}' in defaults block (line {})\n\n\
 Defaults accept attribute operations only:\n  \
@@ -2367,6 +2439,7 @@ fn parse_repeat(
     base_suffix: &str,
     out_nodes: &mut Vec<SceneNode>,
     out_shapes: &mut Vec<Shape>,
+    repeat_expanded: &mut RepeatProvenance,
 ) -> Result<()> {
     if header.tokens.len() < 3 {
         return Err(parse_err(
@@ -2416,8 +2489,10 @@ fn parse_repeat(
             env: &iter_env,
             suffix: &suffix,
             rename: &rename,
+            in_repeat: true,
             out_nodes,
             out_shapes,
+            repeat_expanded,
         };
         expand_nodes(body, &mut context)?;
     }
@@ -2467,8 +2542,10 @@ struct ExpansionContext<'a> {
     env: &'a Env,
     suffix: &'a str,
     rename: &'a HashSet<String>,
+    in_repeat: bool,
     out_nodes: &'a mut Vec<SceneNode>,
     out_shapes: &'a mut Vec<Shape>,
+    repeat_expanded: &'a mut RepeatProvenance,
 }
 
 /// Expand a body of scene-node lines for one repeat iteration.
@@ -2488,6 +2565,9 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
         "place" => {
             let mut place = parse_place_line(line, body, context.env)?;
             suffix_place(&mut place, context.suffix, context.rename);
+            if context.in_repeat {
+                context.repeat_expanded.insert(place.name.clone());
+            }
             context.out_nodes.push(SceneNode::Place(place));
         }
         "group" => {
@@ -2497,13 +2577,18 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
                 env: context.env,
                 suffix: context.suffix,
                 rename: context.rename,
+                in_repeat: context.in_repeat,
                 out_nodes: &mut children,
                 out_shapes: context.out_shapes,
+                repeat_expanded: context.repeat_expanded,
             };
             expand_nodes(body, &mut child_context)?;
             group.children = children;
             group.name = format!("{}{}", group.name, context.suffix);
             suffix_group_refs(&mut group, context.rename, context.suffix);
+            if context.in_repeat {
+                context.repeat_expanded.insert(group.name.clone());
+            }
             context.out_nodes.push(SceneNode::Group(group));
         }
         "createlink" => {
@@ -2512,6 +2597,9 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
             rewrite_ref(&mut link.source, context.rename, context.suffix);
             link.name = new_name.clone();
             shape.name = new_name;
+            if context.in_repeat {
+                context.repeat_expanded.insert(link.name.clone());
+            }
             context.out_nodes.push(SceneNode::Link(link));
             context.out_shapes.push(shape);
         }
@@ -2522,8 +2610,12 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
             context.suffix,
             context.out_nodes,
             context.out_shapes,
+            context.repeat_expanded,
         )?,
         keyword => {
+            if let Some(d) = slash_comment_diag(line) {
+                return Err(StrokError::ParseDiagnostics(vec![d]));
+            }
             return Err(parse_err(
                 line,
                 &format!(

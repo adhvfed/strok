@@ -50,6 +50,7 @@ The file is the source of truth. Edit it directly or use the CLI — both work."
     after_help = "\
 DSL REFERENCE — everything you can write inside a .strok file:
 
+  # Comments start with # (no // comments)
   documentsize 800x600
 
   shape <name> template=<T>
@@ -57,8 +58,8 @@ DSL REFERENCE — everything you can write inside a .strok file:
 
     Attributes (all shapes):
       fill #rrggbb | none | $token
-      fill radial(center, 80%, #d8b480, transparent)
-      fill linear(top, bottom, #ff0000, #0000ff)
+      fill radial(center, 80%, #d8b480, transparent)   stops also accept $token
+      fill linear(top, bottom, $sky-top, $sky-low)
       stroke #rrggbb | none | $token
       stroke-width 4
       stroke-linecap round | butt | square
@@ -151,8 +152,10 @@ DSL REFERENCE — everything you can write inside a .strok file:
       accent #c8863a
     scheme dark                          a theme overriding some tokens
       hero #f4c266
-    Reference a token in any fill/stroke:   fill $hero    stroke $accent
+    Reference a token in fills, strokes, or gradient stops:
+      fill $hero    stroke $accent    fill linear(top, bottom, $hero, $accent)
     Render one theme:    render --out icon.png --scheme dark
+    Render base only:    render --out icon.png --scheme default   (or base)
     Render every theme:  render --out icon.png   →  icon.png + icon-dark.png
     inspect --svg --scheme dark            see resolved colors for a theme
 
@@ -573,7 +576,8 @@ Render the document to a PNG.
          useful for previewing a single shape mid-build.
 
 Colorschemes:
-  --scheme <name>   render one scheme to --out.
+  --scheme <name>   render one scheme to --out (use 'default' or 'base' to
+                    render only the base palette).
   (omit --scheme)   with --out set, render the base palette to --out plus
                     every scheme to <out>-<scheme>.png.
 

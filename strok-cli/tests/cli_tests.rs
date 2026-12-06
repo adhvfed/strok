@@ -2041,3 +2041,139 @@ fn watch_notes_sidecar_and_scheme_switching() {
     cleanup(&strok_path);
     cleanup(&sidecar);
 }
+
+#[test]
+fn render_scheme_default_and_base_with_token_gradients() {
+    let strok_path = write_temp_strok(concat!(
+        "#Brief: multi-scheme gradient scene with no space after #
+",
+        "documentsize 64x64
+",
+        "
+",
+        "palette
+",
+        "  top #0a1428
+",
+        "  low #1f3b6e
+",
+        "
+",
+        "scheme dawn
+",
+        "  top #3b1d4a
+",
+        "  low #f29d63
+",
+        "
+",
+        "shape sky template=rectangle
+",
+        "  fill linear(top, bottom, $top, $low)
+",
+        "
+",
+        "place bg shape=sky at=0,0 size=64x64
+",
+    ));
+
+    let out_default = temp_path("png");
+    let out_default_dawn = out_default.with_file_name(format!(
+        "{}-dawn.png",
+        out_default.file_stem().unwrap().to_str().unwrap()
+    ));
+    let out_base = temp_path("png");
+    let out_dawn = temp_path("png");
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_strok"))
+            .arg("-f")
+            .arg(&strok_path)
+            .args(args)
+            .output()
+            .expect("run strok")
+    };
+
+    let r_def = run(&[
+        "render",
+        "--scheme",
+        "default",
+        "--out",
+        out_default.to_str().unwrap(),
+    ]);
+    assert!(
+        r_def.status.success(),
+        "render --scheme default failed: {}",
+        String::from_utf8_lossy(&r_def.stderr)
+    );
+    assert!(out_default.exists(), "base PNG should be written");
+    assert!(
+        !out_default_dawn.exists(),
+        "--scheme default must NOT also emit -dawn.png"
+    );
+
+    let r_base = run(&[
+        "render",
+        "--scheme",
+        "base",
+        "--out",
+        out_base.to_str().unwrap(),
+    ]);
+    assert!(
+        r_base.status.success(),
+        "render --scheme base failed: {}",
+        String::from_utf8_lossy(&r_base.stderr)
+    );
+
+    let r_dawn = run(&[
+        "render",
+        "--scheme",
+        "dawn",
+        "--out",
+        out_dawn.to_str().unwrap(),
+    ]);
+    assert!(
+        r_dawn.status.success(),
+        "render --scheme dawn failed: {}",
+        String::from_utf8_lossy(&r_dawn.stderr)
+    );
+
+    let bytes_def = fs::read(&out_default).unwrap();
+    let bytes_base = fs::read(&out_base).unwrap();
+    let bytes_dawn = fs::read(&out_dawn).unwrap();
+    assert_eq!(bytes_def, bytes_base, "default and base should match");
+    assert_ne!(
+        bytes_def, bytes_dawn,
+        "$token gradient stops should change pixels under dawn scheme"
+    );
+
+    cleanup(&strok_path);
+    cleanup(&out_default);
+    cleanup(&out_default_dawn);
+    cleanup(&out_base);
+    cleanup(&out_dawn);
+}
+
+#[test]
+fn render_slash_comment_gives_helpful_error() {
+    let strok_path = write_temp_strok(
+        "// wrong comment style
+documentsize 64x64
+",
+    );
+    let out = temp_path("png");
+    let res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&strok_path)
+        .args(["render", "--out", out.to_str().unwrap()])
+        .output()
+        .expect("run strok");
+    assert!(!res.status.success());
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("comments in .strok start with '#', not '//'"),
+        "expected helpful comment hint, got: {stderr}"
+    );
+    cleanup(&strok_path);
+    cleanup(&out);
+}

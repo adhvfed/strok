@@ -249,6 +249,9 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
             // Per-place text content: lets one text shape serve many labels.
             "content" => overrides.push(parse_content(body_line)?),
             _ => {
+                if let Some(d) = super::slash_comment_diag(body_line) {
+                    return Err(StrokError::ParseDiagnostics(vec![d]));
+                }
                 let mut d = body_line.diag(
                     0,
                     format!(

@@ -294,7 +294,12 @@ fn grad_edge() -> impl Strategy<Value = GradientEdge> {
 }
 
 fn grad_stops() -> impl Strategy<Value = Vec<GradientStop>> {
-    let stop = hex_color().prop_map(|c| GradientStop {
+    let stop_color = prop_oneof![
+        3 => hex_color(),
+        1 => ident().prop_map(|t| format!("${}", t)),
+        1 => Just("transparent".to_string()),
+    ];
+    let stop = stop_color.prop_map(|c| GradientStop {
         color: c,
         position: None,
     });
@@ -430,6 +435,7 @@ fn scene_strategy() -> impl Strategy<Value = Scene> {
             components: Vec::new(),
             nodes: places.into_iter().map(SceneNode::Place).collect(),
             imported_shape_names: Default::default(),
+            repeat_expanded_nodes: Default::default(),
         })
 }
 

@@ -572,16 +572,21 @@ fn apply_scheme_choice(shared: &Shared, fields: &HashMap<String, String>) -> Res
         state.scheme = None;
         return Ok(());
     }
-    anyhow::ensure!(
-        state.schemes.iter().any(|name| name == choice),
-        "unknown scheme '{}' (defined schemes: {})",
-        choice,
-        if state.schemes.is_empty() {
-            "(none)".to_string()
-        } else {
-            state.schemes.join(", ")
+    if !state.schemes.iter().any(|name| name == choice) {
+        if choice == "default" || choice == "base" {
+            state.scheme = None;
+            return Ok(());
         }
-    );
+        anyhow::bail!(
+            "unknown scheme '{}' (defined schemes: {}; use 'default' or 'base' for the base palette)",
+            choice,
+            if state.schemes.is_empty() {
+                "(none)".to_string()
+            } else {
+                state.schemes.join(", ")
+            }
+        );
+    }
     state.scheme = Some(choice.to_string());
     Ok(())
 }

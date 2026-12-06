@@ -623,22 +623,8 @@ impl Color {
         if s == "transparent" {
             return Ok(Color::Hex("#00000000".to_string()));
         }
-        if let Some(token) = s.strip_prefix('$') {
-            // A single `.` is allowed for the dotted category spelling
-            // (`$color.accent` — same token as `$accent`).
-            if token.is_empty()
-                || token.starts_with('.')
-                || token.ends_with('.')
-                || token.matches('.').count() > 1
-                || !token
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-            {
-                return Err(StrokError::ParseError(format!(
-                    "'{}' is not a valid color token — use $name or $category.name (letters, digits, -, _)",
-                    s
-                )));
-            }
+        if s.starts_with('$') {
+            let token = validate_color_token(s)?;
             return Ok(Color::Token(token.to_string()));
         }
         if !s.starts_with('#') {
@@ -920,7 +906,29 @@ fn split_gradient_args(s: &str) -> Vec<&str> {
     s.split(',').collect()
 }
 
-/// Parse gradient stop strings like "#ff0000", "#ff0000 50%", "transparent".
+/// Validate a `$name` or `$category.name` color token reference, returning the
+/// token name without its leading `$`.
+fn validate_color_token(s: &str) -> Result<&str> {
+    let token = s.strip_prefix('$').unwrap_or("");
+    // A single `.` is allowed for the dotted category spelling
+    // (`$color.accent` — same token as `$accent`).
+    if token.is_empty()
+        || token.starts_with('.')
+        || token.ends_with('.')
+        || token.matches('.').count() > 1
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return Err(StrokError::ParseError(format!(
+            "'{}' is not a valid color token — use $name or $category.name (letters, digits, -, _)",
+            s
+        )));
+    }
+    Ok(token)
+}
+
+/// Parse gradient stop strings like "#ff0000", "#ff0000 50%", "$accent", "transparent".
 fn parse_gradient_stops(parts: &[&str]) -> Result<Vec<GradientStop>> {
     let mut stops = Vec::new();
     for part in parts {
@@ -933,6 +941,9 @@ fn parse_gradient_stops(parts: &[&str]) -> Result<Vec<GradientStop>> {
         // Resolve "transparent" to last-color-at-zero-opacity or black transparent
         let color = if color_str == "transparent" {
             "transparent".to_string()
+        } else if color_str.starts_with('$') {
+            validate_color_token(color_str)?;
+            color_str.to_string()
         } else if let Some(hex) = color_str.strip_prefix('#') {
             if (hex.len() != 6 && hex.len() != 8) || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err(StrokError::ParseError(format!(
@@ -943,7 +954,7 @@ fn parse_gradient_stops(parts: &[&str]) -> Result<Vec<GradientStop>> {
             color_str.to_string()
         } else {
             return Err(StrokError::ParseError(format!(
-                "invalid gradient stop color: '{}' — use #rrggbb or transparent",
+                "invalid gradient stop color: '{}' — use #rrggbb, #rrggbbaa, $token, or transparent",
                 color_str
             )));
         };

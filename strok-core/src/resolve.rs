@@ -1773,9 +1773,11 @@ fn emit_svg_stroke(color: &Option<Color>, svg: &mut String) {
 
 // ── Colorscheme resolution ────────────────────────────────────────────
 
-/// Return a clone of `scene` with every `Color::Token` replaced by the
-/// concrete color it resolves to under `scheme` (or the base palette when
-/// `scheme` is `None`). Errors on an unknown scheme or undefined token.
+/// Return a clone of `scene` with every `Color::Token` (including `$token`
+/// stops inside gradients) replaced by the concrete color it resolves to under
+/// `scheme` (or the base palette when `scheme` is `None`, `"default"`, or
+/// `"base"` unless a scheme literally has that name). Errors on an unknown
+/// scheme or undefined token.
 ///
 /// Run this before `resolve_scene` / rendering. The DSL emitter keeps tokens
 /// intact, so this never touches the source file.
@@ -1786,15 +1788,18 @@ pub fn apply_scheme(scene: &Scene, scheme: Option<&str>) -> Result<Scene> {
     // resolution so a broken reference is reported even on the base palette.
     validate_references(scene)?;
 
-    if let Some(name) = scheme {
-        if !scene.palette.has_scheme(name) {
+    let effective_scheme = match scheme {
+        None => None,
+        Some(name) if scene.palette.has_scheme(name) => Some(name),
+        Some("default" | "base") => None,
+        Some(name) => {
             return Err(StrokError::ParseError(format!(
-                "unknown scheme '{}' — defined schemes: {}",
+                "unknown scheme '{}' — defined schemes: {} (use 'default' or 'base' for the base palette)",
                 name,
                 scheme_names(scene)
             )));
         }
-    }
+    };
 
     let mut out = scene.clone();
     let mut palette = scene.palette.clone();
@@ -1808,14 +1813,14 @@ pub fn apply_scheme(scene: &Scene, scheme: Option<&str>) -> Result<Scene> {
             palette.tokens.push((t.dotted(), t.value.clone()));
         }
     }
-    resolve_color_ops(&mut out.defaults, &palette, scheme)?;
+    resolve_color_ops(&mut out.defaults, &palette, effective_scheme)?;
     for shape in &mut out.shapes {
-        resolve_color_ops(&mut shape.operations, &palette, scheme)?;
+        resolve_color_ops(&mut shape.operations, &palette, effective_scheme)?;
     }
     for component in &mut out.components {
-        resolve_color_nodes(&mut component.children, &palette, scheme)?;
+        resolve_color_nodes(&mut component.children, &palette, effective_scheme)?;
     }
-    resolve_color_nodes(&mut out.nodes, &palette, scheme)?;
+    resolve_color_nodes(&mut out.nodes, &palette, effective_scheme)?;
     Ok(out)
 }
 
@@ -1968,14 +1973,56 @@ fn resolve_font_token(scene: &Scene, family: &str) -> String {
 }
 
 fn resolve_color(color: &mut Color, palette: &Palette, scheme: Option<&str>) -> Result<()> {
-    if let Color::Token(token) = color {
-        match palette.resolve(token, scheme) {
+    match color {
+        Color::Token(token) => match palette.resolve(token, scheme) {
             Some(hex) => *color = Color::parse(hex)?,
             None => {
                 return Err(StrokError::ParseError(format!(
                     "undefined color token '${}'",
                     token
                 )))
+            }
+        },
+        Color::LinearGradient(g) => resolve_gradient_stops(&mut g.stops, palette, scheme)?,
+        Color::RadialGradient(g) => resolve_gradient_stops(&mut g.stops, palette, scheme)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn resolve_gradient_stops(
+    stops: &mut [GradientStop],
+    palette: &Palette,
+    scheme: Option<&str>,
+) -> Result<()> {
+    for stop in stops {
+        if let Some(token) = stop.color.strip_prefix('$') {
+            let resolved = palette.resolve(token, scheme).ok_or_else(|| {
+                StrokError::ParseError(format!("undefined color token '${}'", token))
+            })?;
+            match Color::parse(resolved)? {
+                Color::Hex(hex) => {
+                    stop.color = if resolved == "transparent" {
+                        "transparent".to_string()
+                    } else {
+                        hex
+                    };
+                }
+                Color::CurrentColor => {
+                    stop.color = "currentColor".to_string();
+                }
+                Color::None => {
+                    return Err(StrokError::ParseError(format!(
+                        "color token '${}' resolves to 'none', which cannot be used in a gradient stop (use 'transparent' or a hex color)",
+                        token
+                    )));
+                }
+                other => {
+                    return Err(StrokError::ParseError(format!(
+                        "color token '${}' resolves to '{}', which cannot be used in a gradient stop",
+                        token, other
+                    )));
+                }
             }
         }
     }
@@ -2141,11 +2188,14 @@ fn resolve_transparent_stops(stops: &mut [GradientStop]) {
         if stops[i].color == "transparent" {
             // Look for nearest non-transparent color (prefer preceding)
             let base = find_nearest_color(stops, i).unwrap_or_else(|| last_color.clone());
-            // Strip alpha from base if it has one
-            let rgb = if base.len() == 9 {
-                base[..7].to_string()
+            // Strip alpha from base if it has one; fall back to black if neighbor
+            // is a non-hex keyword such as `currentColor`.
+            let rgb = if base.starts_with('#') && base.len() == 9 {
+                &base[..7]
+            } else if base.starts_with('#') && base.len() == 7 {
+                base.as_str()
             } else {
-                base
+                "#000000"
             };
             stops[i].color = format!("{}00", rgb);
         } else {
@@ -3727,5 +3777,132 @@ place part shape=block at=40,45 size=20x10{rotation}
         let transform = placed_shape_transform(&scene, "part").unwrap();
         assert_eq!(crate::attrs::apply(&transform, 0.0, 0.0), (105.0, 56.0));
         assert_eq!(crate::attrs::apply(&transform, 100.0, 100.0), (125.0, 66.0));
+    }
+
+    #[test]
+    fn apply_scheme_resolves_gradient_token_stops_and_schemes() {
+        let input = "documentsize 100x100
+
+palette
+  sky-top #090e1c
+  sky-low #1a2848
+  glow #ffe4a8cc
+
+tokens
+  color.rim #334455
+
+scheme dawn
+  sky-top #2b1d3d
+  sky-low #f29d63
+  glow #ff6b4acc
+
+shape sky template=rectangle
+  fill linear(top, bottom, $sky-top, $color.sky-low 75%, $rim)
+
+shape halo template=ellipse
+  fill radial(center, 60%, $glow, transparent)
+
+place p_sky shape=sky at=0,0 size=100x100
+place p_halo shape=halo at=20,20 size=60x60
+";
+        let scene = dsl_parse::parse_file(input).unwrap();
+
+        let base_svg = resolve_scene(&apply_scheme(&scene, None).unwrap());
+        assert!(base_svg.contains("stop-color=\"#090e1c\""), "{base_svg}");
+        assert!(base_svg.contains("stop-color=\"#1a2848\""), "{base_svg}");
+        assert!(base_svg.contains("stop-color=\"#334455\""), "{base_svg}");
+        // `transparent` after `$glow` (#ffe4a8cc) fades to #ffe4a8 at opacity 0.
+        assert!(base_svg.contains("stop-color=\"#ffe4a8\""), "{base_svg}");
+        assert!(
+            base_svg.contains("<stop offset=\"100%\" stop-color=\"#ffe4a8\" stop-opacity=\"0\"/>"),
+            "{base_svg}"
+        );
+
+        let dawn_svg = resolve_scene(&apply_scheme(&scene, Some("dawn")).unwrap());
+        assert!(dawn_svg.contains("stop-color=\"#2b1d3d\""), "{dawn_svg}");
+        assert!(dawn_svg.contains("stop-color=\"#f29d63\""), "{dawn_svg}");
+        assert!(dawn_svg.contains("stop-color=\"#334455\""), "{dawn_svg}");
+        assert!(
+            dawn_svg.contains("<stop offset=\"100%\" stop-color=\"#ff6b4a\" stop-opacity=\"0\"/>"),
+            "{dawn_svg}"
+        );
+    }
+
+    #[test]
+    fn apply_scheme_rejects_undefined_and_none_gradient_token_stops() {
+        let missing = "documentsize 100x100
+
+palette
+  sky #090e1c
+
+shape s template=rectangle
+  fill linear(top, bottom, $sky, $nope)
+
+place p shape=s at=0,0 size=100x100
+";
+        let scene = dsl_parse::parse_file(missing).unwrap();
+        let err = apply_scheme(&scene, None).unwrap_err().to_string();
+        assert!(err.contains("undefined color token '$nope'"), "{err}");
+
+        let none_tok = "documentsize 100x100
+
+palette
+  sky #090e1c
+  empty none
+
+shape s template=rectangle
+  fill linear(top, bottom, $sky, $empty)
+
+place p shape=s at=0,0 size=100x100
+";
+        let scene = dsl_parse::parse_file(none_tok).unwrap();
+        let err = apply_scheme(&scene, None).unwrap_err().to_string();
+        assert!(err.contains("cannot be used in a gradient stop"), "{err}");
+    }
+
+    #[test]
+    fn apply_scheme_accepts_default_and_base_for_base_palette() {
+        let input = "documentsize 100x100
+
+palette
+  ink #112233
+
+scheme dawn
+  ink #ffaa00
+
+shape s template=rectangle
+  fill $ink
+
+place p shape=s at=0,0 size=100x100
+";
+        let scene = dsl_parse::parse_file(input).unwrap();
+        let none_svg = resolve_scene(&apply_scheme(&scene, None).unwrap());
+        let default_svg = resolve_scene(&apply_scheme(&scene, Some("default")).unwrap());
+        let base_svg = resolve_scene(&apply_scheme(&scene, Some("base")).unwrap());
+        assert_eq!(default_svg, none_svg);
+        assert_eq!(base_svg, none_svg);
+        assert!(default_svg.contains("#112233"), "{default_svg}");
+
+        let err = apply_scheme(&scene, Some("nope")).unwrap_err().to_string();
+        assert!(err.contains("unknown scheme 'nope'"), "{err}");
+        assert!(err.contains("'default' or 'base'"), "{err}");
+
+        // Explicit user-defined `scheme default` still takes precedence.
+        let explicit = "documentsize 100x100
+
+palette
+  ink #112233
+
+scheme default
+  ink #445566
+
+shape s template=rectangle
+  fill $ink
+
+place p shape=s at=0,0 size=100x100
+";
+        let explicit_scene = dsl_parse::parse_file(explicit).unwrap();
+        let svg = resolve_scene(&apply_scheme(&explicit_scene, Some("default")).unwrap());
+        assert!(svg.contains("#445566"), "{svg}");
     }
 }

@@ -717,36 +717,25 @@ impl Document {
         }
     }
 
-    /// Load from a string. Detects v3 vs v2 format.
+    /// Load a v3 DSL document from a string.
     pub fn load_str(text: &str) -> Result<Self> {
-        // v3 format starts with "documentsize"
-        let trimmed = text.trim_start();
-        let first_word = trimmed.split_whitespace().next().unwrap_or("");
-
-        if first_word == "documentsize" || first_word == "#" || first_word == "use" {
-            let scene = crate::dsl_parse::parse_file(text)?;
-            Ok(Document::from_scene(scene))
-        } else {
-            Err(StrokError::ParseError(
-                "unrecognized file format (expected v3 DSL starting with 'documentsize')"
-                    .to_string(),
-            ))
+        if text.trim().is_empty() {
+            return Err(StrokError::ParseError(
+                "empty document (expected v3 DSL starting with 'documentsize')".to_string(),
+            ));
         }
+        let scene = crate::dsl_parse::parse_file(text)?;
+        Ok(Document::from_scene(scene))
     }
 
-    /// Load from a string with a file path, enabling `use` import resolution.
+    /// Load a v3 DSL document from a string with a file path, enabling `use` import resolution.
     pub fn load_str_with_path(text: &str, file_path: &Path) -> Result<Self> {
-        let trimmed = text.trim_start();
-        let first_word = trimmed.split_whitespace().next().unwrap_or("");
-
-        if first_word == "documentsize" || first_word == "#" || first_word == "use" {
-            let scene = crate::dsl_parse::parse_file_with_path(text, file_path)?;
-            Ok(Document::from_scene(scene))
-        } else {
-            Err(StrokError::ParseError(
-                "unrecognized file format (expected v3 DSL starting with 'documentsize')"
-                    .to_string(),
-            ))
+        if text.trim().is_empty() {
+            return Err(StrokError::ParseError(
+                "empty document (expected v3 DSL starting with 'documentsize')".to_string(),
+            ));
         }
+        let scene = crate::dsl_parse::parse_file_with_path(text, file_path)?;
+        Ok(Document::from_scene(scene))
     }
 }

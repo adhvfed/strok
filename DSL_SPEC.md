@@ -278,8 +278,8 @@ All shapes support these style operations:
 
 ```
 fill #rrggbb | none | currentColor
-fill radial(center, 80%, #d8b480, transparent)
-fill linear(top, bottom, #ff0000, #0000ff)
+fill radial(center, 80%, #d8b480, transparent)    # stops accept #hex, $token, or transparent
+fill linear(top, bottom, $sky-top, $sky-low)
 fill-rule nonzero | even-odd          # interior rule for self-intersecting/holey paths
 stroke #rrggbb | none | currentColor
 stroke-width 4
@@ -549,7 +549,7 @@ defaults
 ## Colorschemes
 
 Name colors once in a `palette`, then swap them per theme with `scheme` blocks.
-Reference a token anywhere a color is accepted (`fill`/`stroke`) as `$name`.
+Reference a token anywhere a color is accepted (`fill`, `stroke`, or `linear(...)`/`radial(...)` gradient stops) as `$name` (or `$color.name`).
 
 ```
 palette
@@ -572,9 +572,10 @@ else falls back to the base `palette`. Token values must be a hex color,
 Selecting a scheme is a render/inspect concern, not a file concern:
 
 ```
-strok -f icon.strok render --out icon.png --scheme dark   # one theme
-strok -f icon.strok render --out icon.png                 # base + every scheme,
-                                                          # → icon.png, icon-dark.png
+strok -f icon.strok render --out icon.png --scheme dark    # one theme
+strok -f icon.strok render --out icon.png --scheme default # base palette only (or 'base')
+strok -f icon.strok render --out icon.png                  # base + every scheme,
+                                                           # → icon.png, icon-dark.png
 strok -f icon.strok inspect --svg --scheme dark           # resolved SVG for a theme
 ```
 
