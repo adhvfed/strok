@@ -24,7 +24,26 @@ pub struct RenderRegion {
     pub height: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+/// Raster format returned by a [`MediaResolver`] callback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFormat {
+    Png,
+    Jpeg,
+}
+
+/// Decoded-ready raster bytes returned by a [`MediaResolver`] for an SVG `<image href="...">`.
+#[derive(Debug, Clone)]
+pub struct MediaImage {
+    pub bytes: Arc<Vec<u8>>,
+    pub format: MediaFormat,
+}
+
+/// Callback that resolves custom SVG `<image href="...">` URIs (such as
+/// `strok-video://...` and `strok-image://...`) into raster bytes during
+/// `usvg` tree parsing.
+pub type MediaResolver = Arc<dyn Fn(&str) -> Option<MediaImage> + Send + Sync>;
+
+#[derive(Clone, Default)]
 pub struct RenderOptions {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -36,6 +55,24 @@ pub struct RenderOptions {
     /// Optional crop in document coordinates. Rendering a focused region at a
     /// large output size is useful for inspecting fine geometry and materials.
     pub region: Option<RenderRegion>,
+    /// Base directory for resolving relative `<image href="...">` file paths.
+    pub resources_dir: Option<std::path::PathBuf>,
+    /// Optional custom image/video URI resolver (`strok-video://`, `strok-image://`).
+    pub media_resolver: Option<MediaResolver>,
+}
+
+impl std::fmt::Debug for RenderOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("background", &self.background)
+            .field("color", &self.color)
+            .field("region", &self.region)
+            .field("resources_dir", &self.resources_dir)
+            .field("has_media_resolver", &self.media_resolver.is_some())
+            .finish()
+    }
 }
 
 /// Reusable rasterization context that caches system fonts once across many
@@ -140,8 +177,24 @@ impl RenderContext {
             svg
         };
 
+        let mut image_href_resolver = resvg::usvg::ImageHrefResolver::default();
+        if let Some(resolver) = opts.media_resolver.clone() {
+            let default_resolve = resvg::usvg::ImageHrefResolver::default_string_resolver();
+            image_href_resolver.resolve_string = Box::new(move |href, usvg_opts| {
+                if let Some(media) = resolver(href) {
+                    return match media.format {
+                        MediaFormat::Png => Some(resvg::usvg::ImageKind::PNG(media.bytes)),
+                        MediaFormat::Jpeg => Some(resvg::usvg::ImageKind::JPEG(media.bytes)),
+                    };
+                }
+                default_resolve(href, usvg_opts)
+            });
+        }
+
         let opt = resvg::usvg::Options {
             fontdb: Arc::clone(&self.fontdb),
+            resources_dir: opts.resources_dir.clone(),
+            image_href_resolver,
             ..Default::default()
         };
         let tree = resvg::usvg::Tree::from_str(svg, &opt)

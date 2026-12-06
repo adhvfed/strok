@@ -2608,3 +2608,160 @@ sequence fps=10 audio="./audio/score.lace"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn image_and_video_templates_render_and_advance_frames() {
+    // Skip cleanly if ffmpeg is unavailable in the test environment.
+    if Command::new("ffmpeg").arg("-version").output().is_err() {
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!("strok_media_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Generate a 1-second test MP4: first 0.5s solid red, next 0.5s solid blue.
+    let clip_path = dir.join("clip.mp4");
+    let ff = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=160x90:d=0.5:r=20",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=160x90:d=0.5:r=20",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-pix_fmt",
+            "yuv420p",
+            clip_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffmpeg to create test clip");
+    assert!(
+        ff.status.success(),
+        "ffmpeg fixture failed: {}",
+        String::from_utf8_lossy(&ff.stderr)
+    );
+
+    // Also generate a 160x90 PNG image fixture (green).
+    let img_path = dir.join("card.png");
+    let ff_img = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=160x90:d=0.1",
+            "-frames:v",
+            "1",
+            img_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run ffmpeg to create test png");
+    assert!(ff_img.status.success());
+
+    let scene_path = dir.join("scene.strok");
+    std::fs::write(
+        &scene_path,
+        r#"documentsize 320x180
+
+timeline duration=1s fps=10
+
+shape bg template=rectangle
+  fill #111827
+
+shape thumb template=image
+  src "./card.png"
+  crop 0.1,0.1,0.8,0.8
+  round-corners 8
+  stroke #ffffff
+  stroke-width 2
+
+shape recording template=video
+  src "./clip.mp4"
+  from 0
+  speed 1
+  fit cover
+  round-corners 10
+  stroke #f59e0b
+  stroke-width 2
+
+place backdrop shape=bg at=0,0 size=320x180
+place pic shape=thumb at=16,40 size=120x100
+place vid shape=recording at=152,40 size=152x100
+"#,
+    )
+    .unwrap();
+
+    // Render at t=0.1s (red) and t=0.8s (blue) and verify both succeed and differ!
+    let f_early = dir.join("early.png");
+    let f_late = dir.join("late.png");
+    for (at, out) in [("0.1s", &f_early), ("0.8s", &f_late)] {
+        let res = Command::new(env!("CARGO_BIN_EXE_strok"))
+            .arg("-f")
+            .arg(&scene_path)
+            .args(["render", "--at", at, "--out", out.to_str().unwrap()])
+            .output()
+            .expect("run strok render --at");
+        assert!(
+            res.status.success(),
+            "strok render --at {at} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let b_early = std::fs::read(&f_early).unwrap();
+    let b_late = std::fs::read(&f_late).unwrap();
+    assert_eq!(&b_early[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&b_late[..8], b"\x89PNG\r\n\x1a\n");
+    assert_ne!(
+        b_early, b_late,
+        "video frames should change between 0.1s and 0.8s"
+    );
+
+    // Also render a filmstrip and an MP4 video through prewarm_media.
+    let strip = dir.join("strip.png");
+    let strip_res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&scene_path)
+        .args([
+            "animate",
+            "--filmstrip",
+            "4",
+            "--out",
+            strip.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run filmstrip");
+    assert!(
+        strip_res.status.success(),
+        "filmstrip failed: {}",
+        String::from_utf8_lossy(&strip_res.stderr)
+    );
+    assert!(strip.exists());
+
+    let mp4 = dir.join("out.mp4");
+    let vid_res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&scene_path)
+        .args(["animate", "--out", mp4.to_str().unwrap()])
+        .output()
+        .expect("run animate mp4");
+    assert!(
+        vid_res.status.success(),
+        "animate mp4 failed: {}",
+        String::from_utf8_lossy(&vid_res.stderr)
+    );
+    assert!(std::fs::metadata(&mp4).unwrap().len() > 1000);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -136,6 +136,7 @@ fn golden_png_perceptual() {
                 background: Some("#ffffff".into()),
                 color: Some("#000000".into()),
                 region: None,
+                ..Default::default()
             };
             let png =
                 render_to_png(&doc, &opts).unwrap_or_else(|e| panic!("render {stem}@{size}: {e}"));
@@ -207,6 +208,7 @@ fn golden_contact_sheet() {
                 background: None,
                 color: Some("#000000".into()),
                 region: None,
+                ..Default::default()
             };
             let png = render_to_png(&doc, &opts)
                 .unwrap_or_else(|e| panic!("render {stem} for sheet: {e}"));

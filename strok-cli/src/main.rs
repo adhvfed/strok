@@ -1,6 +1,7 @@
 mod animate;
 mod cli;
 mod mcp;
+mod media;
 mod watch;
 
 use anyhow::{Context, Result};
@@ -462,6 +463,7 @@ fn run() -> Result<()> {
                                     timeline: None,
                                     camera: None,
                                     sequence: None,
+                                    runtime: Default::default(),
                                 };
                                 let out = dsl_emit::emit_scene(&single_scene);
                                 // Strip documentsize line
@@ -558,12 +560,15 @@ fn run() -> Result<()> {
                 } => {
                     let region = region.as_deref().map(parse_region_spec).transpose()?;
                     let outline = parse_outline_selection(outline)?;
+                    let media_cache = media::VideoMediaCache::new();
                     let opts = RenderOptions {
                         width: *width,
                         height: *height,
                         background: bg.clone(),
                         color: color.clone(),
                         region,
+                        resources_dir: path.parent().map(|p| p.to_path_buf()),
+                        media_resolver: Some(media_cache.resolver()),
                     };
 
                     if let Some(at_str) = at.as_deref() {
@@ -953,12 +958,15 @@ fn run() -> Result<()> {
                             }
                         }
                         "png" => {
+                            let media_cache = media::VideoMediaCache::new();
                             let opts = RenderOptions {
                                 width: *width,
                                 height: *height,
                                 background: None,
                                 color: color.clone(),
                                 region: None,
+                                resources_dir: path.parent().map(|p| p.to_path_buf()),
+                                media_resolver: Some(media_cache.resolver()),
                             };
                             let png_bytes = render_to_png(&doc, &opts)?;
                             match out {
@@ -1294,6 +1302,7 @@ fn diff_since(
         background: Some("#ffffff".into()),
         color: color.map(|s| s.to_string()),
         region: None,
+        ..Default::default()
     };
     let before_png = render_to_png(&before_doc, &opts)?;
     let after_png = render_to_png(&doc, &opts)?;
@@ -1819,6 +1828,7 @@ fn batch_render(args: BatchArgs) -> Result<()> {
                     background: bg.map(|s| s.to_string()),
                     color: color.map(|s| s.to_string()),
                     region: None,
+                    ..Default::default()
                 };
                 let png_bytes = render_to_png(&doc, &opts)?;
                 let name = if single_size {
@@ -1849,6 +1859,7 @@ fn batch_render(args: BatchArgs) -> Result<()> {
                 background: None,
                 color: color.map(|s| s.to_string()),
                 region: None,
+                ..Default::default()
             };
             sheet_tiles.push(SheetTile {
                 name: stem.clone(),

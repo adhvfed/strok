@@ -43,6 +43,10 @@ pub enum Template {
         from: f64,
         to: f64,
     },
+    /// Raster image (`src`, `fit`, `crop`, `round-corners`, `stroke`).
+    Image,
+    /// Video clip (`src`, `from`, `speed`, `loop`, `fit`, `crop`, `round-corners`).
+    Video,
 }
 
 impl Template {
@@ -72,9 +76,11 @@ impl Template {
                 from: 0.0,
                 to: 270.0,
             },
+            "image" => Template::Image,
+            "video" => Template::Video,
             _ => {
                 return err(format!(
-                    "unknown template '{}' — valid templates: rectangle, ellipse, triangle, line, path, text, polygon, star, spiral, arc",
+                    "unknown template '{}' — valid templates: rectangle, ellipse, triangle, line, path, text, polygon, star, spiral, arc, image, video",
                     s
                 ));
             }
@@ -160,6 +166,8 @@ impl std::fmt::Display for Template {
             Template::Arc { from, to } => {
                 write!(f, "arc from={} to={}", fmt_num(*from), fmt_num(*to))
             }
+            Template::Image => write!(f, "image"),
+            Template::Video => write!(f, "video"),
         }
     }
 }
@@ -298,6 +306,58 @@ pub enum Operation {
     Blur(f64),
     TextAnchor(TextAnchor),
     LetterSpacing(f64),
+
+    // Media (`template=image` and `template=video`)
+    Src(String),
+    Fit(MediaFit),
+    From(f64),
+    Speed(f64),
+    Loop(bool),
+    Crop(f64, f64, f64, f64),
+}
+
+/// How an `image` or `video` shape fits inside its placed `size=WxH` box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaFit {
+    /// Fill the entire box, cropping excess (`preserveAspectRatio="xMidYMid slice"`).
+    Cover,
+    /// Fit completely inside the box, letterboxing if needed (`xMidYMid meet`).
+    Contain,
+    /// Stretch non-uniformly to fill the exact box (`none`).
+    Fill,
+}
+
+impl MediaFit {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cover" => Some(Self::Cover),
+            "contain" => Some(Self::Contain),
+            "fill" => Some(Self::Fill),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Fill => "fill",
+        }
+    }
+
+    pub fn svg_preserve_aspect_ratio(&self) -> &'static str {
+        match self {
+            Self::Cover => "xMidYMid slice",
+            Self::Contain => "xMidYMid meet",
+            Self::Fill => "none",
+        }
+    }
+}
+
+impl std::fmt::Display for MediaFit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
 }
 
 /// Target anchor type for `convert-point` (E2.5).
@@ -691,6 +751,95 @@ impl Shape {
     /// Whether this shape is a text shape.
     pub fn is_text(&self) -> bool {
         self.template == Template::Text
+    }
+
+    /// Whether this shape is a raster image or video media shape.
+    pub fn is_media(&self) -> bool {
+        matches!(self.template, Template::Image | Template::Video)
+    }
+
+    /// Whether this shape is a video clip shape.
+    pub fn is_video(&self) -> bool {
+        self.template == Template::Video
+    }
+
+    /// Media source path/URL (`src "..."`), last one wins.
+    pub fn media_src(&self) -> Option<&str> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::Src(s) = op {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Media fit mode (`fit cover|contain|fill`), last one wins.
+    pub fn media_fit(&self) -> Option<MediaFit> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::Fit(f) = op {
+                Some(*f)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Video start offset in seconds (`from <secs>`), last one wins.
+    pub fn media_from(&self) -> Option<f64> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::From(v) = op {
+                Some(*v)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Video playback speed multiplier (`speed <rate>`), last one wins.
+    pub fn media_speed(&self) -> Option<f64> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::Speed(v) = op {
+                Some(*v)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Whether a video loops at EOF (`loop true|false`), last one wins.
+    pub fn media_loop(&self) -> Option<bool> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::Loop(v) = op {
+                Some(*v)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Optional media source crop rectangle `(x, y, w, h)` (0..1 normalized or >1 pixels).
+    pub fn media_crop(&self) -> Option<(f64, f64, f64, f64)> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::Crop(x, y, w, h) = op {
+                Some((*x, *y, *w, *h))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Uniform `round-corners` radius if set on this shape (used for media clipping).
+    pub fn round_corners_uniform(&self) -> Option<f64> {
+        self.operations.iter().rev().find_map(|op| match op {
+            Operation::RoundCorners {
+                radii: CornerRadii::Uniform(r),
+            } => Some(*r),
+            Operation::RoundCorners {
+                radii: CornerRadii::PerCorner(list),
+            } => list.first().map(|(_, r)| *r),
+            _ => None,
+        })
     }
 
     /// Get opacity from operations (last one wins).
@@ -1135,7 +1284,13 @@ impl Shape {
                 | Operation::FontSize(_)
                 | Operation::FontFamily(_)
                 | Operation::FontWeight(_)
-                | Operation::FontStyle(_) => {}
+                | Operation::FontStyle(_)
+                | Operation::Src(_)
+                | Operation::Fit(_)
+                | Operation::From(_)
+                | Operation::Speed(_)
+                | Operation::Loop(_)
+                | Operation::Crop(_, _, _, _) => {}
             }
         }
 
@@ -1145,7 +1300,7 @@ impl Shape {
     /// Generate initial geometry for a template.
     fn initial_geometry(&self, coord_space: (f64, f64)) -> PathData {
         match self.template {
-            Template::Rectangle => PathData {
+            Template::Rectangle | Template::Image | Template::Video => PathData {
                 coord_space,
                 points: vec![
                     NamedPoint {

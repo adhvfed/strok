@@ -439,6 +439,7 @@ fn scene_strategy() -> impl Strategy<Value = Scene> {
             timeline: None,
             camera: None,
             sequence: None,
+            runtime: SceneRuntimeMeta::default(),
         })
 }
 

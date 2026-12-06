@@ -68,6 +68,8 @@ shape <name> template=<template>
 | `star points=K inner=F` | tip1, dip1, … | yes | 2K alternating vertices (K 3–32, default 5); `inner` is the inner radius as a fraction of the outer (0–1 exclusive, default 0.4) |
 | `spiral turns=T` | start, turn1, …, end | no | Geometric spiral: a 3/4 outer sweep then shrinking half-turns (T 0–12, default 2, rounded to a constructible sweep); its bounding box fills the authored box, so square placements keep the turns circular. Give it a stroke |
 | `arc from=A to=B` | start, mid1, …, end | no | Open arc segment; degrees, 0° at 12 o'clock, clockwise from A to B (default 0→270) |
+| `image` | tl, tr, br, bl | yes | Raster image (`src`, `fit`, `crop`, `round-corners`, `stroke`) — composites cleanly inside vector frames |
+| `video` | tl, tr, br, bl | yes | Video clip / screen recording (`src`, `from`, `speed`, `loop`, `fit`, `crop`, `round-corners`, `stroke`) — frame-accurate sync with `$t` |
 
 The parametric templates (polygon/star/spiral/arc) carry their parameters on
 the `shape` line and round-trip verbatim. Geometry is inscribed in the

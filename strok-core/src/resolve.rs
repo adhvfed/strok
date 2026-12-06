@@ -872,6 +872,12 @@ fn resolve_place(
         return;
     }
 
+    // Raster image and video shapes emit `<image>` with optional clip & border.
+    if shape.is_media() {
+        resolve_media_place(scene, place, shape, prefix, svg, bboxes, svg_defs);
+        return;
+    }
+
     let (geometry_shape, attr_shape) = find_link_source_shape(scene, shape);
 
     let coord_space = (scene.document_size.w, scene.document_size.h);
@@ -1090,6 +1096,363 @@ fn register_mask_def(
     );
     svg_defs.push((mask_id.to_string(), def));
     Some(mask_id.to_string())
+}
+
+/// Percent-encode a local path or URL component for internal `strok-video://` / `strok-image://` URIs.
+fn percent_encode_media_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+/// Escape an SVG XML attribute value.
+fn xml_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Resolve a `template=image` or `template=video` placement into an SVG `<image>`
+/// element, with automatic rounded-corner `<clipPath>` and optional border `<rect>`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_media_place(
+    scene: &Scene,
+    place: &Place,
+    shape: &Shape,
+    prefix: &str,
+    svg: &mut String,
+    bboxes: &mut HashMap<String, Bbox>,
+    svg_defs: &mut Vec<SvgDef>,
+) {
+    let raw_src = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::Src(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .or_else(|| shape.media_src())
+        .unwrap_or("");
+    if raw_src.is_empty() {
+        return;
+    }
+
+    let fit = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::Fit(f) => Some(*f),
+            _ => None,
+        })
+        .or_else(|| shape.media_fit())
+        .unwrap_or(MediaFit::Cover);
+
+    let from_secs = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::From(v) => Some(*v),
+            _ => None,
+        })
+        .or_else(|| shape.media_from())
+        .unwrap_or(0.0);
+
+    let speed = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::Speed(v) => Some(*v),
+            _ => None,
+        })
+        .or_else(|| shape.media_speed())
+        .unwrap_or(1.0);
+
+    let loop_clip = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::Loop(v) => Some(*v),
+            _ => None,
+        })
+        .or_else(|| shape.media_loop())
+        .unwrap_or(false);
+
+    let crop = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::Crop(x, y, w, h) => Some((*x, *y, *w, *h)),
+            _ => None,
+        })
+        .or_else(|| shape.media_crop());
+
+    let corner_radius = place
+        .overrides
+        .iter()
+        .rev()
+        .find_map(|op| match op {
+            Operation::RoundCorners {
+                radii: CornerRadii::Uniform(r),
+            } => Some(*r),
+            Operation::RoundCorners {
+                radii: CornerRadii::PerCorner(list),
+            } => list.first().map(|(_, r)| *r),
+            _ => None,
+        })
+        .or_else(|| shape.round_corners_uniform())
+        .unwrap_or(0.0)
+        .max(0.0);
+
+    let coord_space = (scene.document_size.w, scene.document_size.h);
+    let pd = shape.resolve(coord_space);
+    let (pos_x, pos_y) = resolve_position(scene, place, &pd, bboxes);
+    let (w, h) = place
+        .size
+        .map(|d| (d.w, d.h))
+        .unwrap_or((scene.document_size.w, scene.document_size.h));
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    let placement = Placement {
+        at: (pos_x, pos_y),
+        size: Some((w, h)),
+        flip: place.flip.map(convert_flip),
+    };
+
+    // Compose flip + rotation + skew about the placed box center.
+    let cx = pos_x + w / 2.0;
+    let cy = pos_y + h / 2.0;
+    let mut transform = place_post_transform(place, Some(&placement));
+    if let Some(flip) = &place.flip {
+        let (fx, fy) = match flip {
+            types::Flip::X => (-1.0, 1.0),
+            types::Flip::Y => (1.0, -1.0),
+            types::Flip::XY => (-1.0, -1.0),
+        };
+        let flip_t = crate::attrs::mul(
+            &crate::attrs::translate(cx, cy),
+            &crate::attrs::mul(
+                &crate::attrs::scale(fx, fy),
+                &crate::attrs::translate(-cx, -cy),
+            ),
+        );
+        transform = Some(match transform {
+            Some(existing) => crate::attrs::mul(&existing, &flip_t),
+            None => flip_t,
+        });
+    }
+
+    let mut bbox = (pos_x, pos_y, w, h);
+    if let Some(ref t) = transform {
+        bbox = crate::attrs::transform_bbox(t, bbox.0, bbox.1, bbox.2, bbox.3);
+    }
+    bboxes.insert(place.name.clone(), bbox);
+
+    // Resolve relative src against scene.runtime.base_dir for internal media URIs.
+    let resolved_path_str = if !raw_src.starts_with("http://")
+        && !raw_src.starts_with("https://")
+        && !raw_src.starts_with("data:")
+        && !std::path::Path::new(raw_src).is_absolute()
+    {
+        if let Some(ref dir) = scene.runtime.base_dir {
+            let joined = dir.join(raw_src);
+            joined.to_string_lossy().into_owned()
+        } else {
+            raw_src.to_string()
+        }
+    } else {
+        raw_src.to_string()
+    };
+
+    let href = if shape.is_video() {
+        let clip_t = (from_secs + scene.runtime.eval_time * speed).max(0.0);
+        let t_ms = (clip_t * 1000.0).round() as u64;
+        let mut uri = format!(
+            "strok-video://{}?t={}",
+            percent_encode_media_path(&resolved_path_str),
+            t_ms
+        );
+        if let Some((cx0, cy0, cw, ch)) = crop {
+            uri.push_str(&format!(
+                "&crop={},{},{},{}",
+                types::fmt_num(cx0),
+                types::fmt_num(cy0),
+                types::fmt_num(cw),
+                types::fmt_num(ch)
+            ));
+        }
+        if loop_clip {
+            uri.push_str("&loop=1");
+        }
+        uri
+    } else if let Some((cx0, cy0, cw, ch)) = crop {
+        format!(
+            "strok-image://{}?crop={},{},{},{}",
+            percent_encode_media_path(&resolved_path_str),
+            types::fmt_num(cx0),
+            types::fmt_num(cy0),
+            types::fmt_num(cw),
+            types::fmt_num(ch)
+        )
+    } else {
+        raw_src.to_string()
+    };
+
+    let stroke = resolve_stroke(&place.overrides, shape, &scene.defaults);
+    let stroke_width = resolve_stroke_width(&place.overrides, shape, &scene.defaults);
+    let stroke_dasharray = resolve_stroke_dasharray(&place.overrides, shape, &scene.defaults);
+    let opacity = resolve_opacity(&place.overrides, shape, &scene.defaults);
+    let blur = resolve_blur(&place.overrides, shape, &scene.defaults);
+
+    let clip_ref = place.clip.as_ref().and_then(|names| {
+        register_clip_def(scene, &format!("clip-{}", place.name), names, svg_defs)
+    });
+    let mask_ref = place
+        .mask
+        .as_ref()
+        .and_then(|name| register_mask_def(scene, &format!("mask-{}", place.name), name, svg_defs));
+    let blur_ref = register_blur_filter(&blur, &place.name, svg_defs);
+    let stroke_ref = register_gradient_color(&stroke, &place.name, "stroke", svg_defs);
+
+    let rclip_ref = if corner_radius > 0.0 {
+        let r = corner_radius.min(w / 2.0).min(h / 2.0);
+        let id = format!("rclip-{}", place.name);
+        let def = format!(
+            "<clipPath id=\"{}\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"{}\" ry=\"{}\"/></clipPath>",
+            id,
+            types::fmt_num(pos_x),
+            types::fmt_num(pos_y),
+            types::fmt_num(w),
+            types::fmt_num(h),
+            types::fmt_num(r),
+            types::fmt_num(r),
+        );
+        svg_defs.push((id.clone(), def));
+        Some(id)
+    } else {
+        None
+    };
+
+    let has_border = stroke.as_ref().is_some_and(|c| !matches!(c, Color::None));
+    let needs_wrapper = has_border || (clip_ref.is_some() && rclip_ref.is_some());
+
+    if needs_wrapper {
+        svg.push_str(prefix);
+        svg.push_str(&format!("  <g id=\"{}\"", place.name));
+        if let Some(op) = opacity {
+            svg.push_str(&format!(" opacity=\"{}\"", types::fmt_num(op)));
+        }
+        if let Some(ref filter_id) = blur_ref {
+            svg.push_str(&format!(" filter=\"url(#{})\"", filter_id));
+        }
+        if let Some(ref clip_id) = clip_ref {
+            svg.push_str(&format!(" clip-path=\"url(#{})\"", clip_id));
+        }
+        if let Some(ref mask_id) = mask_ref {
+            svg.push_str(&format!(" mask=\"url(#{})\"", mask_id));
+        }
+        if let Some(ref t) = transform {
+            svg.push_str(&format!(
+                " transform=\"{}\"",
+                crate::attrs::emit_transform(t)
+            ));
+        }
+        svg.push_str(">\n");
+
+        svg.push_str(prefix);
+        svg.push_str(&format!(
+            "    <image href=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"{}\"",
+            xml_escape_attr(&href),
+            types::fmt_num(pos_x),
+            types::fmt_num(pos_y),
+            types::fmt_num(w),
+            types::fmt_num(h),
+            fit.svg_preserve_aspect_ratio(),
+        ));
+        if let Some(ref rclip_id) = rclip_ref {
+            svg.push_str(&format!(" clip-path=\"url(#{})\"", rclip_id));
+        }
+        svg.push_str(" />\n");
+
+        if has_border {
+            let r = corner_radius.min(w / 2.0).min(h / 2.0);
+            svg.push_str(prefix);
+            svg.push_str(&format!(
+                "    <rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"none\"",
+                types::fmt_num(pos_x),
+                types::fmt_num(pos_y),
+                types::fmt_num(w),
+                types::fmt_num(h),
+            ));
+            if r > 0.0 {
+                svg.push_str(&format!(
+                    " rx=\"{}\" ry=\"{}\"",
+                    types::fmt_num(r),
+                    types::fmt_num(r)
+                ));
+            }
+            emit_svg_stroke_ref(&stroke, &stroke_ref, svg);
+            if let Some(sw) = stroke_width {
+                svg.push_str(&format!(" stroke-width=\"{}\"", types::fmt_num(sw)));
+            }
+            if let Some(ref da) = stroke_dasharray {
+                let da_str: Vec<String> = da.iter().map(|v| types::fmt_num(*v)).collect();
+                svg.push_str(&format!(" stroke-dasharray=\"{}\"", da_str.join(" ")));
+            }
+            svg.push_str(" />\n");
+        }
+
+        svg.push_str(prefix);
+        svg.push_str("  </g>\n");
+    } else {
+        svg.push_str(prefix);
+        svg.push_str(&format!(
+            "  <image id=\"{}\" href=\"{}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"{}\"",
+            place.name,
+            xml_escape_attr(&href),
+            types::fmt_num(pos_x),
+            types::fmt_num(pos_y),
+            types::fmt_num(w),
+            types::fmt_num(h),
+            fit.svg_preserve_aspect_ratio(),
+        ));
+        if let Some(op) = opacity {
+            svg.push_str(&format!(" opacity=\"{}\"", types::fmt_num(op)));
+        }
+        if let Some(ref filter_id) = blur_ref {
+            svg.push_str(&format!(" filter=\"url(#{})\"", filter_id));
+        }
+        if let Some(ref clip_id) = clip_ref.or(rclip_ref) {
+            svg.push_str(&format!(" clip-path=\"url(#{})\"", clip_id));
+        }
+        if let Some(ref mask_id) = mask_ref {
+            svg.push_str(&format!(" mask=\"url(#{})\"", mask_id));
+        }
+        if let Some(ref t) = transform {
+            svg.push_str(&format!(
+                " transform=\"{}\"",
+                crate::attrs::emit_transform(t)
+            ));
+        }
+        svg.push_str(" />\n");
+    }
 }
 
 /// Resolve a text shape placement into an SVG <text> element.
@@ -3913,5 +4276,67 @@ place p shape=s at=0,0 size=100x100
         let explicit_scene = dsl_parse::parse_file(explicit).unwrap();
         let svg = resolve_scene(&apply_scheme(&explicit_scene, Some("default")).unwrap());
         assert!(svg.contains("#445566"), "{svg}");
+    }
+
+    #[test]
+    fn resolve_image_and_video_media_roundtrip_and_svg() {
+        let src = r#"documentsize 1280x720
+
+shape shot_img template=image
+  src "./assets/hero.png"
+  fit contain
+  crop 0.1,0.2,0.8,0.6
+  round-corners 16
+  stroke #e5e7eb
+  stroke-width 2
+
+shape demo_vid template=video
+  src "./clips/demo.mp4"
+  from 4.5
+  speed 2
+  loop true
+  fit cover
+  round-corners 12
+
+place p_img shape=shot_img at=40,50 size=600x400
+place p_vid shape=demo_vid at=680,50 size=560x315
+  crop 0.05,0.08,0.9,0.82
+"#;
+        let parsed = dsl_parse::parse_file(src).unwrap();
+        let emitted = crate::dsl_emit::emit_scene(&parsed);
+        let reparsed = dsl_parse::parse_file(&emitted).unwrap();
+        assert_eq!(parsed, reparsed, "media DSL should roundtrip losslessly");
+
+        let at_t = dsl_parse::parse_file_at(
+            src,
+            crate::animate::TimeContext::at_seconds(1.25, 4.0, 30.0),
+        )
+        .unwrap();
+        let svg = resolve_scene(&at_t);
+
+        // Image with crop + round-corners + stroke emits <g>, rclip, <image>, and border <rect>
+        assert!(
+            svg.contains("strok-image://./assets/hero.png?crop=0.1,0.2,0.8,0.6"),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("preserveAspectRatio=\"xMidYMid meet\""),
+            "{svg}"
+        );
+        assert!(svg.contains("<clipPath id=\"rclip-p_img\">"), "{svg}");
+        assert!(svg.contains("stroke=\"#e5e7eb\""), "{svg}");
+
+        // Video at t=1.25s with from=4.5, speed=2 => clip_t = 4.5 + 2.5 = 7.0s = 7000ms
+        assert!(
+            svg.contains(
+                "strok-video://./clips/demo.mp4?t=7000&amp;crop=0.05,0.08,0.9,0.82&amp;loop=1"
+            ),
+            "{svg}"
+        );
+        assert!(
+            svg.contains("preserveAspectRatio=\"xMidYMid slice\""),
+            "{svg}"
+        );
+        assert!(svg.contains("<clipPath id=\"rclip-p_vid\">"), "{svg}");
     }
 }

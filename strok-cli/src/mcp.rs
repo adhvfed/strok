@@ -867,12 +867,15 @@ fn render_evaluated_scene(args: &Json, scene: &Scene) -> Result<Vec<u8>, String>
             })
         })
         .transpose()?;
+    let media_cache = crate::media::VideoMediaCache::new();
     let opts = RenderOptions {
         width: arg_int(args, "width"),
         height: arg_int(args, "height"),
         background: arg_str(args, "bg"),
         color: arg_str(args, "color"),
         region,
+        resources_dir: None,
+        media_resolver: Some(media_cache.resolver()),
     };
     let (source_w, source_h) = opts
         .region

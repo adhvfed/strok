@@ -230,6 +230,26 @@ impl PartialEq for RepeatProvenance {
     }
 }
 
+/// Non-syntactic runtime evaluation metadata attached to a [`Scene`].
+///
+/// Excluded from `PartialEq` so `parse(emit(scene)) == scene` round-trip
+/// equality holds regardless of where/when the scene was parsed.
+#[derive(Debug, Clone, Default)]
+pub struct SceneRuntimeMeta {
+    /// Evaluation timestamp in seconds (`TimeContext.t`) when parsed for
+    /// animation/video. Defaults to `0.0` for static scenes.
+    pub eval_time: f64,
+    /// Directory containing the `.strok` file that produced this scene, used
+    /// to resolve relative media `src` paths cleanly across subdirectories.
+    pub base_dir: Option<std::path::PathBuf>,
+}
+
+impl PartialEq for SceneRuntimeMeta {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// Top-level scene container.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
@@ -267,6 +287,9 @@ pub struct Scene {
     pub timeline: Option<crate::animate::Timeline>,
     pub camera: Option<crate::animate::CameraView>,
     pub sequence: Option<crate::animate::Sequence>,
+    /// Evaluation timestamp and source directory for media resolution (excluded
+    /// from `PartialEq` for round-trip stability).
+    pub runtime: SceneRuntimeMeta,
 }
 
 impl Scene {
@@ -286,6 +309,7 @@ impl Scene {
             timeline: None,
             camera: None,
             sequence: None,
+            runtime: SceneRuntimeMeta::default(),
         }
     }
 
@@ -613,6 +637,7 @@ mod tests {
             timeline: None,
             camera: None,
             sequence: None,
+            runtime: SceneRuntimeMeta::default(),
             nodes: vec![SceneNode::Group(Group {
                 name: "bloom".to_string(),
                 children: vec![SceneNode::Place(Place {

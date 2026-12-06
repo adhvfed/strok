@@ -77,6 +77,7 @@ fn render_with_custom_size() {
         background: None,
         color: None,
         region: None,
+        ..Default::default()
     };
     let png = render_to_png(&doc, &opts).unwrap();
     assert_eq!(png_dimensions(&png), (100, 100));

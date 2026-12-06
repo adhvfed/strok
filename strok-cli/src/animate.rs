@@ -19,6 +19,8 @@ use strok_render::{
     RenderOptions, SheetOptions, SheetTile,
 };
 
+use crate::media::VideoMediaCache;
+
 #[derive(Debug, Clone, Default)]
 pub struct AnimateOptions {
     pub duration: Option<f64>,
@@ -503,6 +505,57 @@ impl<'a> RenderPlan<'a> {
         }
     }
 
+    /// Sample start/mid/end SVGs across this plan and pre-decode any referenced
+    /// `template=video` clips into RAM in one streaming `ffmpeg` pass per clip.
+    fn prewarm_media(&self, cache: &VideoMediaCache, scheme_override: Option<&str>) {
+        let mut svgs = Vec::new();
+        match self {
+            Self::Single {
+                source,
+                file_path,
+                duration,
+                fps,
+                audio_bundle,
+                ..
+            } => {
+                for frac in [0.0_f64, 0.5, 1.0] {
+                    let t = duration * frac;
+                    let tc = TimeContext::at_seconds(t, *duration, *fps)
+                        .with_audio(signals_at(audio_bundle.as_deref(), t));
+                    if let Ok((svg, _, _)) =
+                        render_frame_svg(source, *file_path, tc, scheme_override)
+                    {
+                        svgs.push(svg);
+                    }
+                }
+            }
+            Self::Sequence {
+                shots,
+                fps,
+                audio_bundle,
+                ..
+            } => {
+                for shot in shots {
+                    let sc = scheme_override.or(shot.scheme.as_deref());
+                    for frac in [0.0_f64, 0.5, 1.0] {
+                        let local_t = shot.duration * frac;
+                        let global_t = shot.start + local_t;
+                        let tc = TimeContext::at_seconds(local_t, shot.duration, *fps)
+                            .with_audio(signals_at(audio_bundle.as_deref(), global_t));
+                        if let Ok((svg, _, _)) =
+                            render_frame_svg(&shot.source, Some(&shot.path), tc, sc)
+                        {
+                            svgs.push(svg);
+                        }
+                    }
+                }
+            }
+        }
+        if !svgs.is_empty() {
+            cache.prewarm_from_svgs(&svgs, self.fps());
+        }
+    }
+
     /// Render a single frame at global timestamp `t` to straight-alpha RGBA8
     /// plus a concise badge label (e.g. `t=1.50s` or `S2·vigil B3.1`).
     fn render_rgba_at(
@@ -641,7 +694,9 @@ fn render_sequence_rgba(
             TimeContext::at_seconds(local_t, shot.duration, fps).with_audio(audio_frame.clone());
         let sc = scheme_override.or(shot.scheme.as_deref());
         let (svg, dw, dh) = render_frame_svg(&shot.source, Some(&shot.path), tc, sc)?;
-        ctx.render_svg_to_rgba(&svg, w, h, dw, dh, render_opts)
+        let mut shot_opts = render_opts.clone();
+        shot_opts.resources_dir = shot.path.parent().map(|p| p.to_path_buf());
+        ctx.render_svg_to_rgba(&svg, w, h, dw, dh, &shot_opts)
             .with_context(|| format!("failed to rasterize shot {}", shot.index + 1))
     };
 
@@ -849,12 +904,15 @@ pub fn render_sequence_frame_at(
     let plan = RenderPlan::build(source, file_path, opts)?;
     let (doc_w, doc_h) = plan.doc_size();
     let (w, h) = target_dimensions(doc_w, doc_h, opts.width, opts.height);
+    let media_cache = VideoMediaCache::new();
     let render_opts = RenderOptions {
         width: Some(w),
         height: Some(h),
         background: opts.background.clone(),
         color: opts.color.clone(),
         region: None,
+        resources_dir: file_path.and_then(|p| p.parent().map(|d| d.to_path_buf())),
+        media_resolver: Some(media_cache.resolver()),
     };
     let ctx = RenderContext::new();
     let (png, _) =
@@ -893,12 +951,15 @@ pub fn render_filmstrip_png(
             .collect()
     };
 
+    let media_cache = VideoMediaCache::new();
     let render_opts = RenderOptions {
         width: Some(tile_w),
         height: Some(tile_h),
         background: opts.background.clone(),
         color: opts.color.clone(),
         region: None,
+        resources_dir: file_path.and_then(|p| p.parent().map(|d| d.to_path_buf())),
+        media_resolver: Some(media_cache.resolver()),
     };
     let ctx = RenderContext::new();
     let workers = worker_count(opts.workers).min(n);
@@ -972,12 +1033,16 @@ pub fn render_frames_dir(
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create frames directory '{}'", out_dir.display()))?;
 
+    let media_cache = VideoMediaCache::new();
+    plan.prewarm_media(&media_cache, opts.scheme.as_deref());
     let render_opts = RenderOptions {
         width: Some(w),
         height: Some(h),
         background: opts.background.clone(),
         color: opts.color.clone(),
         region: None,
+        resources_dir: file_path.and_then(|p| p.parent().map(|d| d.to_path_buf())),
+        media_resolver: Some(media_cache.resolver()),
     };
     let ctx = RenderContext::new();
     let workers = worker_count(opts.workers).min(total_frames as usize);
@@ -1160,12 +1225,16 @@ pub fn render_video(
             .ok_or_else(|| anyhow::anyhow!("failed to open ffmpeg stdin"))?,
     );
 
+    let media_cache = VideoMediaCache::new();
+    plan.prewarm_media(&media_cache, opts.scheme.as_deref());
     let render_opts = RenderOptions {
         width: Some(w),
         height: Some(h),
         background: opts.background.clone(),
         color: opts.color.clone(),
         region: None,
+        resources_dir: file_path.and_then(|p| p.parent().map(|d| d.to_path_buf())),
+        media_resolver: Some(media_cache.resolver()),
     };
     let ctx = RenderContext::new();
     let workers = worker_count(opts.workers);

@@ -79,6 +79,12 @@ const SHAPE_OPS: &[&str] = &[
     "font-style",
     "text-anchor",
     "letter-spacing",
+    "src",
+    "fit",
+    "from",
+    "speed",
+    "loop",
+    "crop",
     "applyeffect",
 ];
 
@@ -94,8 +100,11 @@ pub fn parse_file(input: &str) -> Result<Scene> {
 /// top-level `timeline` block when `time.duration == 0`).
 pub fn parse_file_at(input: &str, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
-    let mut parser = LineParser::new_with_time(lines, time.clone());
-    parser.parse_scene()
+    let eval_time = time.t;
+    let mut parser = LineParser::new_with_time(lines, time);
+    let mut scene = parser.parse_scene()?;
+    scene.runtime.eval_time = eval_time;
+    Ok(scene)
 }
 
 /// Parse with error recovery (E3.1): one malformed top-level block no longer
@@ -119,13 +128,16 @@ pub fn parse_file_with_path(input: &str, file_path: &Path) -> Result<Scene> {
 /// Parse a .strok file with a known file path at a specific [`TimeContext`].
 pub fn parse_file_with_path_at(input: &str, file_path: &Path, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
+    let eval_time = time.t;
     let mut parser = LineParser::new_with_time(lines, time.clone());
     let mut scene = parser.parse_scene()?;
+    scene.runtime.eval_time = eval_time;
 
     // Resolve imports
     let canonical = file_path
         .canonicalize()
         .unwrap_or_else(|_| file_path.to_path_buf());
+    scene.runtime.base_dir = canonical.parent().map(|p| p.to_path_buf());
     let mut visited = HashSet::new();
     visited.insert(canonical.clone());
     resolve_imports(&mut scene, file_path, &mut visited, &time)?;
@@ -197,7 +209,24 @@ fn resolve_imports(
         visited.remove(&canonical);
 
         // Merge shapes (not nodes) from imported scene.
+        let import_dir = canonical.parent();
         for mut shape in imported_scene.shapes {
+            if let Some(dir) = import_dir {
+                for op in &mut shape.operations {
+                    if let Operation::Src(ref mut raw_src) = op {
+                        if !raw_src.is_empty()
+                            && !raw_src.starts_with("http://")
+                            && !raw_src.starts_with("https://")
+                            && !raw_src.starts_with("data:")
+                            && !Path::new(raw_src.as_str()).is_absolute()
+                        {
+                            let joined = dir.join(raw_src.as_str());
+                            let resolved = joined.canonicalize().unwrap_or(joined);
+                            *raw_src = resolved.to_string_lossy().into_owned();
+                        }
+                    }
+                }
+            }
             if let Some(ns) = &import.namespace {
                 shape.name = format!("{}.{}", ns, shape.name);
             }
@@ -797,6 +826,12 @@ fn parse_shape_line(line: &Line, body: &[Line], env: &Env) -> Result<Shape> {
             "font-style" => shape.operations.push(parse_font_style(body_line)?),
             "text-anchor" => shape.operations.push(parse_text_anchor(body_line)?),
             "letter-spacing" => shape.operations.push(parse_letter_spacing(body_line, env)?),
+            "src" => shape.operations.push(parse_src(body_line)?),
+            "fit" => shape.operations.push(parse_fit(body_line)?),
+            "from" => shape.operations.push(parse_media_from(body_line, env)?),
+            "speed" => shape.operations.push(parse_media_speed(body_line, env)?),
+            "loop" => shape.operations.push(parse_media_loop(body_line)?),
+            "crop" => shape.operations.push(parse_media_crop(body_line, env)?),
             "applyeffect" => shape.effects.push(parse_effect(body_line)?),
             _ => {
                 if let Some(d) = slash_comment_diag(body_line) {
@@ -1355,6 +1390,115 @@ fn parse_content(line: &Line) -> Result<Operation> {
     let raw = line.tokens[1..].join(" ");
     let text = unquote_string_value(line, &raw)?;
     Ok(Operation::Content(text))
+}
+
+fn parse_src(line: &Line) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "src requires a file path or URL"));
+    }
+    let raw = line.tokens[1..].join(" ");
+    let src = unquote_string_value(line, &raw)?;
+    Ok(Operation::Src(src))
+}
+
+fn parse_fit(line: &Line) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "fit requires cover, contain, or fill"));
+    }
+    let fit = MediaFit::parse(&line.tokens[1]).ok_or_else(|| {
+        parse_err(
+            line,
+            &format!(
+                "invalid fit '{}' — expected cover, contain, or fill",
+                line.tokens[1]
+            ),
+        )
+    })?;
+    Ok(Operation::Fit(fit))
+}
+
+fn parse_media_from(line: &Line, env: &Env) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "from requires a start offset in seconds"));
+    }
+    let expr = line.tokens[1..].join("");
+    let secs = eval_scalar_l(line, &expr, env)?;
+    Ok(Operation::From(secs.max(0.0)))
+}
+
+fn parse_media_speed(line: &Line, env: &Env) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "speed requires a playback rate multiplier"));
+    }
+    let expr = line.tokens[1..].join("");
+    let rate = eval_scalar_l(line, &expr, env)?;
+    Ok(Operation::Speed(rate.max(0.0)))
+}
+
+fn parse_media_loop(line: &Line) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "loop requires true or false"));
+    }
+    let val = match line.tokens[1].as_str() {
+        "true" | "yes" | "1" => true,
+        "false" | "no" | "0" => false,
+        other => {
+            return Err(parse_err(
+                line,
+                &format!("invalid loop value '{}' — expected true or false", other),
+            ));
+        }
+    };
+    Ok(Operation::Loop(val))
+}
+
+fn parse_media_crop(line: &Line, env: &Env) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "crop requires x,y,w,h"));
+    }
+    // Accept both `crop x,y,w,h` (including expressions with spaces) and `crop x y w h`.
+    let joined = line.tokens[1..].join(" ");
+    let parts: Vec<String> = if joined.contains(',') {
+        // Split on top-level commas (outside parentheses) so expressions like clamp(...) work.
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        for ch in joined.chars() {
+            match ch {
+                '(' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        out.push(cur.trim().to_string());
+        out
+    } else {
+        line.tokens[1..].to_vec()
+    };
+    if parts.len() != 4 {
+        return Err(parse_err(
+            line,
+            "crop requires 4 values: x,y,w,h (normalized 0..1 or pixels >1)",
+        ));
+    }
+    let x = eval_scalar_l(line, &parts[0], env)?;
+    let y = eval_scalar_l(line, &parts[1], env)?;
+    let w = eval_scalar_l(line, &parts[2], env)?;
+    let h = eval_scalar_l(line, &parts[3], env)?;
+    if w <= 0.0 || h <= 0.0 {
+        return Err(parse_err(line, "crop width and height must be positive"));
+    }
+    Ok(Operation::Crop(x.max(0.0), y.max(0.0), w, h))
 }
 
 /// Strip a surrounding pair of quotes from a DSL string value, rejecting
@@ -2986,7 +3130,8 @@ fn eval_rotation(line: &Line, v: &str, env: &Env) -> Result<Rotation> {
     if let Ok(r) = Rotation::parse(v) {
         return Ok(r);
     }
-    Ok(Rotation(eval_scalar_l(line, v, env)?))
+    let expr = v.strip_suffix("deg").unwrap_or(v);
+    Ok(Rotation(eval_scalar_l(line, expr, env)?))
 }
 
 // ── `let` bindings (C13) ──────────────────────────────────────────────

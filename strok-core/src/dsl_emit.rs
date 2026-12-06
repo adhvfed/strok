@@ -528,6 +528,30 @@ fn emit_operation(op: &Operation, out: &mut String) {
         Operation::LetterSpacing(v) => {
             out.push_str(&format!("letter-spacing {}", fmt_num(*v)));
         }
+        Operation::Src(s) => {
+            out.push_str(&format!("src \"{}\"", s));
+        }
+        Operation::Fit(f) => {
+            out.push_str(&format!("fit {}", f));
+        }
+        Operation::From(v) => {
+            out.push_str(&format!("from {}", fmt(*v)));
+        }
+        Operation::Speed(v) => {
+            out.push_str(&format!("speed {}", fmt(*v)));
+        }
+        Operation::Loop(v) => {
+            out.push_str(&format!("loop {}", v));
+        }
+        Operation::Crop(x, y, w, h) => {
+            out.push_str(&format!(
+                "crop {},{},{},{}",
+                fmt(*x),
+                fmt(*y),
+                fmt(*w),
+                fmt(*h)
+            ));
+        }
     }
 }
 

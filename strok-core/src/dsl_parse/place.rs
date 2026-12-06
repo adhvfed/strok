@@ -2,9 +2,10 @@
 
 use super::{
     eval_coord, eval_dimension, eval_rotation, eval_scalar_l, parse_blur, parse_content, parse_err,
-    parse_fill, parse_fill_rule, parse_kv_attrs, parse_opacity, parse_skew_value, parse_stroke,
-    parse_stroke_dasharray, parse_stroke_linecap, parse_stroke_linejoin, parse_stroke_miterlimit,
-    parse_stroke_width, parse_text_anchor, validate_shape_ref, Line,
+    parse_fill, parse_fill_rule, parse_fit, parse_kv_attrs, parse_media_crop, parse_media_from,
+    parse_media_loop, parse_media_speed, parse_opacity, parse_round_corners, parse_skew_value,
+    parse_src, parse_stroke, parse_stroke_dasharray, parse_stroke_linecap, parse_stroke_linejoin,
+    parse_stroke_miterlimit, parse_stroke_width, parse_text_anchor, validate_shape_ref, Line,
 };
 use crate::diagnostics::suggest;
 use crate::error::{Result, StrokError};
@@ -26,6 +27,13 @@ const PLACE_OVERRIDES: &[&str] = &[
     "blur",
     "text-anchor",
     "content",
+    "round-corners",
+    "src",
+    "fit",
+    "from",
+    "speed",
+    "loop",
+    "crop",
 ];
 
 /// Valid `key=` attributes on a `place` line. Unknown keys are rejected (with
@@ -248,6 +256,13 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
             "text-anchor" => overrides.push(parse_text_anchor(body_line)?),
             // Per-place text content: lets one text shape serve many labels.
             "content" => overrides.push(parse_content(body_line)?),
+            "round-corners" => overrides.push(parse_round_corners(body_line, env)?),
+            "src" => overrides.push(parse_src(body_line)?),
+            "fit" => overrides.push(parse_fit(body_line)?),
+            "from" => overrides.push(parse_media_from(body_line, env)?),
+            "speed" => overrides.push(parse_media_speed(body_line, env)?),
+            "loop" => overrides.push(parse_media_loop(body_line)?),
+            "crop" => overrides.push(parse_media_crop(body_line, env)?),
             _ => {
                 if let Some(d) = super::slash_comment_diag(body_line) {
                     return Err(StrokError::ParseDiagnostics(vec![d]));

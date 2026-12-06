@@ -30,6 +30,7 @@ fn assert_close(svg: &str, w: f64, h: f64) {
         background: Some("#ffffff".into()),
         color: Some("#000000".into()),
         region: None,
+        ..Default::default()
     };
     let (imported_svg, iw, ih) = import_resolved(svg);
     assert_eq!((iw, ih), (w, h), "document size recovered");
