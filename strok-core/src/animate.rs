@@ -1597,4 +1597,33 @@ sequence fps=24 audio="./score.wav"
         assert_eq!(rseq.shots.len(), 2);
         assert_eq!(rseq.audio.as_deref(), Some("./score.wav"));
     }
+
+    #[test]
+    fn letter_spacing_dim_parens_and_atan2_work() {
+        let src = r#"documentsize 400x200
+
+shape label template=text
+  content "NORTHERN SIGNAL"
+  font-size 24
+  letter-spacing 4.5
+  text-anchor middle
+  fill #ffffff
+
+shape orb template=ellipse
+  fill #38bdf8
+
+let pulse 0.5
+let ang deg(atan2(1,1))
+place t shape=label at=200,100
+place b shape=orb center=100,100 size=(20+10*$pulse)x(20+10*$pulse) rotation=$ang
+place c shape=orb center=250,100 size=max(10,30)xmix(10,20,0.5)
+"#;
+        let scene = crate::dsl_parse::parse_file(src).unwrap();
+        let svg = crate::resolve::resolve_scene(&scene);
+        assert!(svg.contains(r#"letter-spacing="4.5""#));
+        let emitted = crate::dsl_emit::emit_scene(&scene);
+        assert!(emitted.contains("letter-spacing 4.5"));
+        let reparsed = crate::dsl_parse::parse_file(&emitted).unwrap();
+        assert_eq!(reparsed.shapes[0].letter_spacing(), Some(4.5));
+    }
 }

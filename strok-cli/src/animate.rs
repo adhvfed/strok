@@ -394,7 +394,7 @@ fn render_sequence_rgba(
             Transition::WipeRight { .. } => blend_wipe(&rgba_a, &rgba_b, w, u, false),
             _ => rgba_b,
         };
-        let label = format!("S{} {:.2}s", b.index + 1, clamped_t);
+        let label = format!("S{}/S{} {:.2}s", a.index + 1, b.index + 1, clamped_t);
         return Ok((blended, label));
     }
 

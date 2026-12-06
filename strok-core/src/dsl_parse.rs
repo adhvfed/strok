@@ -78,6 +78,7 @@ const SHAPE_OPS: &[&str] = &[
     "font-weight",
     "font-style",
     "text-anchor",
+    "letter-spacing",
     "applyeffect",
 ];
 
@@ -795,6 +796,7 @@ fn parse_shape_line(line: &Line, body: &[Line], env: &Env) -> Result<Shape> {
             "font-weight" => shape.operations.push(parse_font_weight(body_line)?),
             "font-style" => shape.operations.push(parse_font_style(body_line)?),
             "text-anchor" => shape.operations.push(parse_text_anchor(body_line)?),
+            "letter-spacing" => shape.operations.push(parse_letter_spacing(body_line, env)?),
             "applyeffect" => shape.effects.push(parse_effect(body_line)?),
             _ => {
                 if let Some(d) = slash_comment_diag(body_line) {
@@ -1272,6 +1274,17 @@ fn parse_fill_rule(line: &Line) -> Result<Operation> {
         return Err(parse_err(line, "fill-rule requires a value"));
     }
     Ok(Operation::FillRule(FillRule::parse(&line.tokens[1])?))
+}
+
+fn parse_letter_spacing(line: &Line, env: &Env) -> Result<Operation> {
+    if line.tokens.len() < 2 {
+        return Err(parse_err(line, "letter-spacing requires a numeric value"));
+    }
+    Ok(Operation::LetterSpacing(eval_scalar_l(
+        line,
+        &line.tokens[1],
+        env,
+    )?))
 }
 
 fn parse_text_anchor(line: &Line) -> Result<Operation> {
@@ -2476,6 +2489,7 @@ fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
 /// inside parentheses, directly after `$` (like `$x`), or inside a function
 /// call identifier (like `max(...)`, `mix(...)`, `exp(...)`).
 fn split_top_level_dim_x(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
     let mut depth: usize = 0;
     let mut split_at: Option<usize> = None;
     for (idx, ch) in s.char_indices() {
@@ -2483,13 +2497,25 @@ fn split_top_level_dim_x(s: &str) -> Option<(&str, &str)> {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             'x' if depth == 0 => {
-                if s[..idx].ends_with('$') {
+                // Skip `x` inside a `$var` reference (e.g. `$x`, `$box_x`, `$max-w`).
+                let mut back = idx;
+                while back > 0
+                    && (bytes[back - 1].is_ascii_alphanumeric()
+                        || bytes[back - 1] == b'_'
+                        || bytes[back - 1] == b'-')
+                {
+                    back -= 1;
+                }
+                if back > 0 && bytes[back - 1] == b'$' {
                     continue;
                 }
+                // Skip `x` inside a function call identifier like `max(`, `mix(`, `exp(`.
+                let prev_is_ident_letter =
+                    idx > 0 && (bytes[idx - 1].is_ascii_alphabetic() || bytes[idx - 1] == b'_');
                 let rest = &s[idx + 1..];
                 let after_ident =
                     rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
-                if after_ident.starts_with('(') {
+                if prev_is_ident_letter && after_ident.starts_with('(') {
                     continue;
                 }
                 if split_at.is_some() {

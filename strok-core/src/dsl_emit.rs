@@ -515,6 +515,9 @@ fn emit_operation(op: &Operation, out: &mut String) {
         Operation::TextAnchor(a) => {
             out.push_str(&format!("text-anchor {}", a));
         }
+        Operation::LetterSpacing(v) => {
+            out.push_str(&format!("letter-spacing {}", fmt_num(*v)));
+        }
     }
 }
 

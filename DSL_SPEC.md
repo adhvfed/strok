@@ -307,6 +307,7 @@ font-family "Georgia"
 font-weight bold | normal | 100–900
 font-style normal | italic
 text-anchor start | middle | end
+letter-spacing 4                      # extra horizontal tracking in px
 ```
 
 Text elements have an **estimated bounding box** (embedded Helvetica metrics,
@@ -950,7 +951,7 @@ Any numeric expression (`at=`, `size=`, `rotation=`, `offset=`, `opacity`,
 - `$fps` — frames per second (default `30`)
 - `$duration` — total duration in seconds
 
-And built-in math / easing functions: `sin`, `cos`, `tan`, `abs`, `sqrt`,
+And built-in math / easing functions: `sin`, `cos`, `tan`, `atan2`, `deg`, `rad`, `abs`, `sqrt`,
 `floor`, `ceil`, `round`, `min`, `max`, `pow`, `exp`, `fract`, `mod`, `lerp`,
 `mix`, `clamp`, `smoothstep`, `wave` (`0..1` smooth oscillation), `pingpong`,
 `ease_in`, `ease_out`, `ease_in_out`, `ease_in_quad`, `ease_out_quad`,

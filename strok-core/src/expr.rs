@@ -142,6 +142,9 @@ const KNOWN_FUNCS: &[&str] = &[
     "sin",
     "cos",
     "tan",
+    "atan2",
+    "deg",
+    "rad",
     "sind",
     "cosd",
     "abs",
@@ -449,6 +452,18 @@ fn eval_func(name: &str, args: &[f64]) -> Result<f64> {
         "tan" => {
             arity(1)?;
             Ok(args[0].tan())
+        }
+        "atan2" => {
+            arity(2)?;
+            Ok(args[0].atan2(args[1]))
+        }
+        "deg" => {
+            arity(1)?;
+            Ok(args[0].to_degrees())
+        }
+        "rad" => {
+            arity(1)?;
+            Ok(args[0].to_radians())
         }
         "sind" => {
             arity(1)?;

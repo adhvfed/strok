@@ -297,6 +297,7 @@ pub enum Operation {
     Opacity(NormalizedAmount),
     Blur(f64),
     TextAnchor(TextAnchor),
+    LetterSpacing(f64),
 }
 
 /// Target anchor type for `convert-point` (E2.5).
@@ -670,6 +671,17 @@ impl Shape {
         self.operations.iter().rev().find_map(|op| {
             if let Operation::TextAnchor(a) = op {
                 Some(*a)
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Get letter-spacing from operations (last one wins).
+    pub fn letter_spacing(&self) -> Option<f64> {
+        self.operations.iter().rev().find_map(|op| {
+            if let Operation::LetterSpacing(v) = op {
+                Some(*v)
             } else {
                 None
             }
@@ -1118,6 +1130,7 @@ impl Shape {
                 | Operation::Opacity(_)
                 | Operation::Blur(_)
                 | Operation::TextAnchor(_)
+                | Operation::LetterSpacing(_)
                 | Operation::Content(_)
                 | Operation::FontSize(_)
                 | Operation::FontFamily(_)

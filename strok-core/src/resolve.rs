@@ -1200,6 +1200,9 @@ fn resolve_text_place(
     if let Some(ta) = text_anchor {
         svg.push_str(&format!(" text-anchor=\"{}\"", ta));
     }
+    if let Some(ls) = shape.letter_spacing() {
+        svg.push_str(&format!(" letter-spacing=\"{}\"", types::fmt_num(ls)));
+    }
 
     emit_svg_fill(&fill, svg);
     if let Some(op) = opacity {
