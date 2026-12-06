@@ -1312,3 +1312,9 @@ Multi-shot `sequence` files work with `animate`, `animate --filmstrip`, and
 `render --at` identically to single-shot timelines. Optional audio tracks
 declared via `sequence audio="..."` (or `--audio path.wav` on the CLI / MCP
 `animate`) are muxed automatically into `.mp4`, `.mov`, and `.webm` exports.
+
+When `audio="..."` (or `--audio`) points to a Lovelace `.lace` score, `strok`
+renders the soundtrack in-process in a single pass, feeds exact musical clock,
+spectral bands, and per-track `$stem_<name>` envelopes into every video frame,
+locks `section=<name>` shots to the song's named sections, and muxes the
+rendered stereo audio directly into `.mp4`, `.mov`, or `.webm` output.

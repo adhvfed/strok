@@ -69,10 +69,17 @@ pub fn emit_scene(scene: &Scene) -> String {
     // Emit timeline block if present.
     if let Some(tl) = &scene.timeline {
         out.push_str(&format!(
-            "\ntimeline duration={} fps={}\n",
+            "\ntimeline duration={} fps={}",
             crate::animate::format_time_secs(tl.duration),
             fmt_num(tl.fps),
         ));
+        if let Some(bpm) = tl.bpm {
+            out.push_str(&format!(" bpm={}", fmt_num(bpm)));
+        }
+        if let Some(audio) = &tl.audio {
+            out.push_str(&format!(" audio=\"{}\"", audio));
+        }
+        out.push('\n');
         for track in &tl.tracks {
             let span = format!(
                 "{}..{}",
@@ -130,17 +137,20 @@ pub fn emit_scene(scene: &Scene) -> String {
     // Emit sequence block if present.
     if let Some(seq) = &scene.sequence {
         out.push_str(&format!("\nsequence fps={}", fmt_num(seq.fps)));
+        if let Some(bpm) = seq.bpm {
+            out.push_str(&format!(" bpm={}", fmt_num(bpm)));
+        }
         if let Some(audio) = &seq.audio {
             out.push_str(&format!(" audio=\"{}\"", audio));
         }
         out.push('\n');
         for shot in &seq.shots {
             out.push_str(&format!("  shot \"{}\"", shot.path));
+            if let Some(sec) = &shot.section {
+                out.push_str(&format!(" section={}", sec));
+            }
             if let Some(dur) = shot.duration {
-                out.push_str(&format!(
-                    " duration={}",
-                    crate::animate::format_time_secs(dur)
-                ));
+                out.push_str(&format!(" duration={}", dur));
             }
             if shot.transition != crate::animate::Transition::Cut {
                 out.push_str(&format!(" transition={}", shot.transition));

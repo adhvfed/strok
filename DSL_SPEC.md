@@ -1019,3 +1019,28 @@ sequence fps=30 audio="./audio/score.wav"
 
 Supported shot transitions: `cut`, `fade(<dur>[,<#color>])`,
 `crossfade(<dur>)`, `wipe-left(<dur>)`, `wipe-right(<dur>)`.
+
+### 5. Lovelace `.lace` audiovisual sync & audio-reactive variables
+
+Attach a Lovelace `.lace` score directly to a `sequence` or `timeline` via
+`audio="./audio/score.lace"` (or a pre-rendered `.wav` file):
+
+```strok
+sequence fps=30 audio="./audio/score.lace"
+  shot "./shots/01_title.strok" section=intro transition=fade(1beat,#040712)
+  shot "./shots/02_vigil.strok" section=vigil transition=crossfade(1beat)
+  shot "./shots/03_signal.strok" section=signal transition=crossfade(1beat)
+```
+
+- **Musical units**: durations, track spans, and transitions accept `bars`/`bar`
+  and `beats`/`beat` in addition to `s`/`ms` (resolved from the `.lace` tempo
+  map or explicit `bpm=<N>`).
+- **Section locking**: `section=<name>` pins a shot directly to the exact
+  start/end boundaries of a named `section` in the `.lace` song; overlapping
+  transitions center across the barline so subsequent sections never drift.
+- **Audio-reactive expression variables** (all default gracefully when rendered
+  statically without audio):
+  - Musical clock: `$bpm`, `$beat`, `$bar`, `$beat_phase` (`0..1`)
+  - Spectral & dynamics (`0..1`): `$audio_rms`, `$audio_peak`, `$audio_bass`,
+    `$audio_mid`, `$audio_high`, `$audio_onset`
+  - Isolated per-track Lovelace stems (`0..1`): `$stem_<track_name>`

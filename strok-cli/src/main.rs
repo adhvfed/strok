@@ -583,7 +583,23 @@ fn run() -> Result<()> {
                             };
                             animate::render_sequence_frame_at(&text, Some(path), t, &anim_opts)?
                         } else {
-                            let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                            let tl = parsed_check.timeline.as_ref();
+                            let fps = tl.map(|x| x.fps).unwrap_or(30.0);
+                            let dur = tl.map(|x| x.duration).unwrap_or(0.0);
+                            let audio_signals =
+                                if let Some(rel) = tl.and_then(|x| x.audio.as_deref()) {
+                                    let ap = path.parent().unwrap_or(Path::new(".")).join(rel);
+                                    animate::sample_audio_signals_at(
+                                        &ap,
+                                        fps,
+                                        tl.and_then(|x| x.bpm),
+                                        t,
+                                    )?
+                                } else {
+                                    None
+                                };
+                            let tc = strok_core::animate::TimeContext::at_seconds(t, dur, fps)
+                                .with_audio(audio_signals);
                             let scene = strok_core::animate::evaluate_source_at(
                                 &text,
                                 Some(path),

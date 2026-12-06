@@ -9,8 +9,8 @@ use crate::shape::*;
 use crate::types::*;
 
 use crate::animate::{
-    parse_time_secs, AnimProp, AnimValue, CameraProp, CameraValue, Easing, Sequence, Shot,
-    TimeContext, Timeline, Track, TrackKind, Transition,
+    AnimProp, AnimValue, CameraProp, CameraValue, Easing, Sequence, Shot, TimeContext, TimeValue,
+    Timeline, Track, TrackKind, Transition,
 };
 use crate::diagnostics::{suggest, Diagnostic};
 use crate::expr::{eval_scalar, Env};
@@ -94,7 +94,7 @@ pub fn parse_file(input: &str) -> Result<Scene> {
 /// top-level `timeline` block when `time.duration == 0`).
 pub fn parse_file_at(input: &str, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
-    let mut parser = LineParser::new_with_time(lines, time);
+    let mut parser = LineParser::new_with_time(lines, time.clone());
     parser.parse_scene()
 }
 
@@ -119,7 +119,7 @@ pub fn parse_file_with_path(input: &str, file_path: &Path) -> Result<Scene> {
 /// Parse a .strok file with a known file path at a specific [`TimeContext`].
 pub fn parse_file_with_path_at(input: &str, file_path: &Path, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
-    let mut parser = LineParser::new_with_time(lines, time);
+    let mut parser = LineParser::new_with_time(lines, time.clone());
     let mut scene = parser.parse_scene()?;
 
     // Resolve imports
@@ -128,7 +128,7 @@ pub fn parse_file_with_path_at(input: &str, file_path: &Path, time: TimeContext)
         .unwrap_or_else(|_| file_path.to_path_buf());
     let mut visited = HashSet::new();
     visited.insert(canonical.clone());
-    resolve_imports(&mut scene, file_path, &mut visited, time)?;
+    resolve_imports(&mut scene, file_path, &mut visited, &time)?;
 
     Ok(scene)
 }
@@ -139,7 +139,7 @@ fn resolve_imports(
     scene: &mut Scene,
     current_file: &Path,
     visited: &mut HashSet<PathBuf>,
-    time: TimeContext,
+    time: &TimeContext,
 ) -> Result<()> {
     let base_dir = current_file.parent().unwrap_or(Path::new("."));
 
@@ -159,7 +159,7 @@ fn resolve_imports(
 
             // Std modules are self-contained (no further imports), but reuse
             // the same recursive resolver for consistency/future-proofing.
-            let mut imported_scene = parse_file_at(source, time)?;
+            let mut imported_scene = parse_file_at(source, time.clone())?;
             let marker = PathBuf::from(format!("std::{}", module_name));
             resolve_imports(&mut imported_scene, &marker, visited, time)?;
 
@@ -191,7 +191,7 @@ fn resolve_imports(
             StrokError::ParseError(format!("cannot read import '{}': {}", import.path, e))
         })?;
 
-        let mut imported_scene = parse_file_at(&content, time)?;
+        let mut imported_scene = parse_file_at(&content, time.clone())?;
         resolve_imports(&mut imported_scene, &canonical, visited, time)?;
         // Allow diamond imports (e.g. shot -> assets -> palette AND shot -> palette).
         visited.remove(&canonical);
@@ -2574,9 +2574,15 @@ fn prescan_timeline_header(lines: &[Line]) -> Option<(f64, Option<f64>)> {
     for line in lines {
         if line.indent == 0 && line.tokens.first().map(String::as_str) == Some("timeline") {
             let attrs = parse_kv_attrs(&line.tokens[1..]);
+            let bpm = attrs
+                .get("bpm")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|b| *b > 0.0 && b.is_finite())
+                .unwrap_or(120.0);
             let dur = attrs
                 .get("duration")
-                .and_then(|v| parse_time_secs(v).ok())
+                .and_then(|v| TimeValue::parse(v).ok())
+                .map(|tv| tv.to_seconds(bpm, 4.0))
                 .filter(|d| *d > 0.0 && d.is_finite())?;
             let fps = attrs
                 .get("fps")
@@ -2588,17 +2594,38 @@ fn prescan_timeline_header(lines: &[Line]) -> Option<(f64, Option<f64>)> {
     None
 }
 
-/// Parse a top-level `timeline duration=6s [fps=30]` block.
+/// Parse a top-level `timeline duration=6s [fps=30] [bpm=120] [audio="./score.lace"]` block.
 fn parse_timeline_block(line: &Line, body: &[Line], env: &Env) -> Result<Timeline> {
     let attrs = parse_kv_attrs(&line.tokens[1..]);
+    let bpm = match attrs.get("bpm") {
+        Some(raw) => {
+            let b: f64 = raw
+                .parse()
+                .map_err(|_| parse_err(line, &format!("invalid timeline bpm '{}'", raw)))?;
+            if b <= 0.0 || !b.is_finite() {
+                return Err(parse_err(line, "timeline bpm must be greater than 0"));
+            }
+            Some(b)
+        }
+        None => None,
+    };
+    let effective_bpm = bpm
+        .or_else(|| env.time().audio.as_ref().map(|a| a.bpm))
+        .unwrap_or(120.0);
+    let audio = match attrs.get("audio") {
+        Some(raw) => Some(unquote_string_value(line, raw)?),
+        None => None,
+    };
+
     let duration_str = attrs.get("duration").ok_or_else(|| {
         parse_err(
             line,
-            "timeline requires duration= (e.g. `timeline duration=6s fps=30`)",
+            "timeline requires duration= (e.g. `timeline duration=6s fps=30` or `timeline duration=4bars bpm=96`)",
         )
     })?;
-    let duration = parse_time_secs(duration_str)
-        .map_err(|e| parse_err(line, &format!("invalid timeline duration: {e}")))?;
+    let duration = TimeValue::parse(duration_str)
+        .map_err(|e| parse_err(line, &format!("invalid timeline duration: {e}")))?
+        .to_seconds(effective_bpm, 4.0);
     if duration <= 0.0 || !duration.is_finite() {
         return Err(parse_err(line, "timeline duration must be greater than 0"));
     }
@@ -2624,12 +2651,14 @@ fn parse_timeline_block(line: &Line, body: &[Line], env: &Env) -> Result<Timelin
         if let Some(d) = slash_comment_diag(body_line) {
             return Err(StrokError::ParseDiagnostics(vec![d]));
         }
-        tracks.push(parse_timeline_track(body_line, env)?);
+        tracks.push(parse_timeline_track(body_line, env, effective_bpm)?);
     }
 
     Ok(Timeline {
         duration,
         fps,
+        bpm,
+        audio,
         tracks,
     })
 }
@@ -2638,7 +2667,7 @@ fn parse_timeline_block(line: &Line, body: &[Line], env: &Env) -> Result<Timelin
 /// - `<start>..<end> scheme <from> -> <to> [ease=<curve>]`
 /// - `<start>..<end> token <name> <from_hex> -> <to_hex> [ease=<curve>]`
 /// - `<start>..<end> <target> <prop> <from> -> <to> [ease=<curve>]`
-fn parse_timeline_track(line: &Line, env: &Env) -> Result<Track> {
+fn parse_timeline_track(line: &Line, env: &Env, bpm: f64) -> Result<Track> {
     if line.tokens.len() < 5 {
         return Err(parse_err(
             line,
@@ -2651,15 +2680,17 @@ fn parse_timeline_track(line: &Line, env: &Env) -> Result<Track> {
         return Err(parse_err(
             line,
             &format!(
-                "expected time range '<start>..<end>' (e.g. `0s..6s`), got '{}'",
+                "expected time range '<start>..<end>' (e.g. `0s..6s` or `0beats..8beats`), got '{}'",
                 span_raw
             ),
         ));
     };
-    let start = parse_time_secs(start_raw)
-        .map_err(|e| parse_err(line, &format!("invalid track start time: {e}")))?;
-    let end = parse_time_secs(end_raw)
-        .map_err(|e| parse_err(line, &format!("invalid track end time: {e}")))?;
+    let start = TimeValue::parse(start_raw)
+        .map_err(|e| parse_err(line, &format!("invalid track start time: {e}")))?
+        .to_seconds(bpm, 4.0);
+    let end = TimeValue::parse(end_raw)
+        .map_err(|e| parse_err(line, &format!("invalid track end time: {e}")))?
+        .to_seconds(bpm, 4.0);
     if end < start {
         return Err(parse_err(
             line,
@@ -2835,7 +2866,7 @@ fn parse_camera_endpoint(
     }
 }
 
-/// Parse a top-level `sequence [fps=30] [audio="score.wav"]` movie block.
+/// Parse a top-level `sequence [fps=30] [bpm=120] [audio="score.lace"]` movie block.
 fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
     let attrs = parse_kv_attrs(&line.tokens[1..]);
     let fps = match attrs.get("fps") {
@@ -2849,6 +2880,18 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
             f
         }
         None => 30.0,
+    };
+    let bpm = match attrs.get("bpm") {
+        Some(raw) => {
+            let b: f64 = raw
+                .parse()
+                .map_err(|_| parse_err(line, &format!("invalid sequence bpm '{}'", raw)))?;
+            if b <= 0.0 || !b.is_finite() {
+                return Err(parse_err(line, "sequence bpm must be greater than 0"));
+            }
+            Some(b)
+        }
+        None => None,
     };
     let audio = match attrs.get("audio") {
         Some(raw) => Some(unquote_string_value(line, raw)?),
@@ -2875,19 +2918,33 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
         if body_line.tokens.len() < 2 {
             return Err(parse_err(
                 body_line,
-                r#"shot requires a .strok file path (e.g. `shot "./shots/01.strok" duration=4s`)"#,
+                r#"shot requires a .strok file path (e.g. `shot "./shots/01.strok" duration=4s` or `section=intro`)"#,
             ));
         }
         let path = unquote_string_value(body_line, &body_line.tokens[1])?;
         let shot_attrs = parse_kv_attrs(&body_line.tokens[2..]);
         let duration = match shot_attrs.get("duration") {
             Some(raw) => {
-                let d = parse_time_secs(raw)
+                let d = TimeValue::parse(raw)
                     .map_err(|e| parse_err(body_line, &format!("invalid shot duration: {e}")))?;
-                if d <= 0.0 || !d.is_finite() {
+                if !d.is_positive() {
                     return Err(parse_err(body_line, "shot duration must be greater than 0"));
                 }
                 Some(d)
+            }
+            None => None,
+        };
+        let section = match shot_attrs.get("section") {
+            Some(raw) => {
+                let name = if raw.starts_with('"') {
+                    unquote_string_value(body_line, raw)?
+                } else {
+                    raw.clone()
+                };
+                if name.is_empty() {
+                    return Err(parse_err(body_line, "shot section name cannot be empty"));
+                }
+                Some(name)
             }
             None => None,
         };
@@ -2901,6 +2958,7 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
         shots.push(Shot {
             path,
             duration,
+            section,
             transition,
             scheme,
         });
@@ -2913,7 +2971,12 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
         ));
     }
 
-    Ok(Sequence { fps, audio, shots })
+    Ok(Sequence {
+        fps,
+        bpm,
+        audio,
+        shots,
+    })
 }
 
 /// Evaluate a `rotation=` value: plain `N` / `Ndeg` fast-path through

@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::diagnostics::suggest;
 use crate::error::{Result, StrokError};
@@ -22,8 +23,54 @@ use crate::scene::{Palette, PlacePosition, Scene, SceneNode};
 use crate::shape::Operation;
 use crate::types::{fmt_num, Color, Dimension, NormalizedAmount, Rotation};
 
+/// Audio-reactive and musical clock signals injected into a [`TimeContext`]
+/// when rendering with a Lovelace `.lace` score or `.wav` soundtrack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioFrameSignals {
+    /// Current tempo in beats per minute.
+    pub bpm: f64,
+    /// Continuous beat counter from the start of the soundtrack.
+    pub beat: f64,
+    /// Continuous bar (measure) counter from the start of the soundtrack.
+    pub bar: f64,
+    /// Sawtooth phase `0.0..1.0` inside the current beat.
+    pub beat_phase: f64,
+    /// Normalized overall loudness `0.0..1.0`.
+    pub rms: f64,
+    /// Normalized peak amplitude `0.0..1.0`.
+    pub peak: f64,
+    /// Low-frequency band energy (20–250 Hz), normalized `0.0..1.0`.
+    pub bass: f64,
+    /// Mid-frequency band energy (250–2500 Hz), normalized `0.0..1.0`.
+    pub mid: f64,
+    /// High-frequency band energy (2500–14000 Hz), normalized `0.0..1.0`.
+    pub high: f64,
+    /// Positive spectral-flux onset punch, normalized `0.0..1.0`.
+    pub onset: f64,
+    /// Per-named-track post-FX envelopes from Lovelace, normalized `0.0..1.0`.
+    pub stems: BTreeMap<String, f64>,
+}
+
+impl Default for AudioFrameSignals {
+    fn default() -> Self {
+        Self {
+            bpm: 120.0,
+            beat: 0.0,
+            bar: 0.0,
+            beat_phase: 0.0,
+            rms: 0.0,
+            peak: 0.0,
+            bass: 0.0,
+            mid: 0.0,
+            high: 0.0,
+            onset: 0.0,
+            stems: BTreeMap::new(),
+        }
+    }
+}
+
 /// Time state for evaluating an animated frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TimeContext {
     /// Elapsed time in seconds.
     pub t: f64,
@@ -33,6 +80,8 @@ pub struct TimeContext {
     pub fps: f64,
     /// Zero-based frame index.
     pub frame: u32,
+    /// Optional musical/audio-reactive signals for this frame (O(1) cloned via `Arc`).
+    pub audio: Option<Arc<AudioFrameSignals>>,
 }
 
 impl Default for TimeContext {
@@ -42,6 +91,7 @@ impl Default for TimeContext {
             duration: 0.0,
             fps: 30.0,
             frame: 0,
+            audio: None,
         }
     }
 }
@@ -61,6 +111,7 @@ impl TimeContext {
             duration: duration.max(0.0),
             fps: safe_fps,
             frame,
+            audio: None,
         }
     }
 
@@ -76,7 +127,14 @@ impl TimeContext {
             duration: duration.max(0.0),
             fps: safe_fps,
             frame,
+            audio: None,
         }
+    }
+
+    /// Attach audio-reactive / musical signals for this frame.
+    pub fn with_audio(mut self, audio: Option<Arc<AudioFrameSignals>>) -> Self {
+        self.audio = audio;
+        self
     }
 
     /// Normalized progress `0.0..=1.0` across `duration` (`0.0` when static).
@@ -89,11 +147,109 @@ impl TimeContext {
     }
 }
 
+/// A duration or timestamp specified in wall-clock seconds or musical units (`beats`, `bars`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeValue {
+    Seconds(f64),
+    Beats(f64),
+    Bars(f64),
+}
+
+impl TimeValue {
+    /// Parse `"4s"`, `"500ms"`, `"2beats"`, `"1beat"`, `"4bars"`, `"1bar"`, or bare `"4"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let s = raw.trim();
+        let (num_str, kind) = if let Some(v) = s.strip_suffix("ms") {
+            (v, 0u8)
+        } else if let Some(v) = s.strip_suffix("beats") {
+            (v, 2u8)
+        } else if let Some(v) = s.strip_suffix("beat") {
+            (v, 2u8)
+        } else if let Some(v) = s.strip_suffix("bars") {
+            (v, 3u8)
+        } else if let Some(v) = s.strip_suffix("bar") {
+            (v, 3u8)
+        } else if let Some(v) = s.strip_suffix('s') {
+            (v, 1u8)
+        } else {
+            (s, 1u8)
+        };
+        let v: f64 = num_str.parse().map_err(|_| {
+            StrokError::ParseError(format!(
+                "invalid time '{}' (expected e.g. 2.5s, 500ms, 2beats, or 4bars)",
+                raw
+            ))
+        })?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(StrokError::ParseError(format!(
+                "time must be a finite non-negative number, got '{}'",
+                raw
+            )));
+        }
+        match kind {
+            0 => Ok(Self::Seconds(v * 0.001)),
+            2 => Ok(Self::Beats(v)),
+            3 => Ok(Self::Bars(v)),
+            _ => Ok(Self::Seconds(v)),
+        }
+    }
+
+    /// Resolve to wall-clock seconds given a tempo (`bpm`) and meter (`beats_per_bar`).
+    pub fn to_seconds(self, bpm: f64, beats_per_bar: f64) -> f64 {
+        let safe_bpm = if bpm.is_finite() && bpm > 0.0 {
+            bpm
+        } else {
+            120.0
+        };
+        let safe_bpb = if beats_per_bar.is_finite() && beats_per_bar > 0.0 {
+            beats_per_bar
+        } else {
+            4.0
+        };
+        match self {
+            Self::Seconds(s) => s,
+            Self::Beats(b) => b * 60.0 / safe_bpm,
+            Self::Bars(bars) => bars * safe_bpb * 60.0 / safe_bpm,
+        }
+    }
+
+    /// Whether the underlying numeric value is strictly positive.
+    pub fn is_positive(self) -> bool {
+        match self {
+            Self::Seconds(v) | Self::Beats(v) | Self::Bars(v) => v > 0.0 && v.is_finite(),
+        }
+    }
+}
+
+impl fmt::Display for TimeValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Seconds(s) => write!(f, "{}s", fmt_num(s)),
+            Self::Beats(b) => {
+                if (b - 1.0).abs() < 1e-9 {
+                    write!(f, "1beat")
+                } else {
+                    write!(f, "{}beats", fmt_num(b))
+                }
+            }
+            Self::Bars(bars) => {
+                if (bars - 1.0).abs() < 1e-9 {
+                    write!(f, "1bar")
+                } else {
+                    write!(f, "{}bars", fmt_num(bars))
+                }
+            }
+        }
+    }
+}
+
 /// Top-level `timeline` block stored on a [`Scene`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timeline {
     pub duration: f64,
     pub fps: f64,
+    pub bpm: Option<f64>,
+    pub audio: Option<String>,
     pub tracks: Vec<Track>,
 }
 
@@ -268,6 +424,7 @@ impl CameraValue {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sequence {
     pub fps: f64,
+    pub bpm: Option<f64>,
     pub audio: Option<String>,
     pub shots: Vec<Shot>,
 }
@@ -276,7 +433,8 @@ pub struct Sequence {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shot {
     pub path: String,
-    pub duration: Option<f64>,
+    pub duration: Option<TimeValue>,
+    pub section: Option<String>,
     pub transition: Transition,
     pub scheme: Option<String>,
 }
@@ -287,17 +445,17 @@ pub enum Transition {
     #[default]
     Cut,
     Fade {
-        duration: f64,
+        duration: TimeValue,
         color: String,
     },
     Crossfade {
-        duration: f64,
+        duration: TimeValue,
     },
     WipeLeft {
-        duration: f64,
+        duration: TimeValue,
     },
     WipeRight {
-        duration: f64,
+        duration: TimeValue,
     },
 }
 
@@ -328,12 +486,12 @@ impl Transition {
         };
         let dur_str = args.first().copied().ok_or_else(|| {
             StrokError::ParseError(format!(
-                "transition '{}' needs a duration (e.g. fade(0.8s), crossfade(0.8s), fade:0.8s)",
+                "transition '{}' needs a duration (e.g. fade(0.8s), crossfade(1beat), fade:0.8s)",
                 raw
             ))
         })?;
-        let duration = parse_time_secs(dur_str)?;
-        if duration <= 0.0 {
+        let duration = TimeValue::parse(dur_str)?;
+        if !duration.is_positive() {
             return Err(StrokError::ParseError(
                 "transition duration must be greater than 0".to_string(),
             ));
@@ -358,19 +516,25 @@ impl Transition {
             "wipe-left" => Ok(Self::WipeLeft { duration }),
             "wipe-right" => Ok(Self::WipeRight { duration }),
             _ => Err(StrokError::ParseError(format!(
-                "unknown transition '{}' (expected: cut, fade:<dur>[:#hex], crossfade:<dur>, wipe-left:<dur>, wipe-right:<dur>)",
+                "unknown transition '{}' (expected: cut, fade(...), crossfade(...), wipe-left(...), wipe-right(...))",
                 raw
             ))),
         }
     }
 
-    pub fn overlap_secs(&self) -> f64 {
-        match self {
+    /// How many seconds this transition overlaps the preceding shot at `bpm` / `beats_per_bar`.
+    pub fn overlap_secs_at(&self, bpm: f64, beats_per_bar: f64) -> f64 {
+        match *self {
+            Self::Cut | Self::Fade { .. } => 0.0,
             Self::Crossfade { duration }
             | Self::WipeLeft { duration }
-            | Self::WipeRight { duration } => *duration,
-            Self::Cut | Self::Fade { .. } => 0.0,
+            | Self::WipeRight { duration } => duration.to_seconds(bpm, beats_per_bar),
         }
+    }
+
+    /// How many seconds this transition overlaps the preceding shot (assuming 120 BPM, 4/4).
+    pub fn overlap_secs(&self) -> f64 {
+        self.overlap_secs_at(120.0, 4.0)
     }
 }
 
@@ -380,19 +544,19 @@ impl fmt::Display for Transition {
             Self::Cut => write!(f, "cut"),
             Self::Fade { duration, color } => {
                 if color == "#000000" {
-                    write!(f, "fade:{}", format_time_secs(*duration))
+                    write!(f, "fade:{}", duration)
                 } else {
-                    write!(f, "fade:{}:{}", format_time_secs(*duration), color)
+                    write!(f, "fade:{}:{}", duration, color)
                 }
             }
             Self::Crossfade { duration } => {
-                write!(f, "crossfade:{}", format_time_secs(*duration))
+                write!(f, "crossfade:{}", duration)
             }
             Self::WipeLeft { duration } => {
-                write!(f, "wipe-left:{}", format_time_secs(*duration))
+                write!(f, "wipe-left:{}", duration)
             }
             Self::WipeRight { duration } => {
-                write!(f, "wipe-right:{}", format_time_secs(*duration))
+                write!(f, "wipe-right:{}", duration)
             }
         }
     }
@@ -755,11 +919,12 @@ pub fn evaluate_source_at(
     time: TimeContext,
     scheme: Option<&str>,
 ) -> Result<Scene> {
+    let t = time.t;
     let parsed = match file_path {
         Some(path) => crate::dsl_parse::parse_file_with_path_at(source, path, time)?,
         None => crate::dsl_parse::parse_file_at(source, time)?,
     };
-    apply_timeline_and_scheme(&parsed, time.t, scheme)
+    apply_timeline_and_scheme(&parsed, t, scheme)
 }
 
 /// Apply `scene.timeline` (if present) at timestamp `t` seconds and resolve
@@ -1625,5 +1790,70 @@ place c shape=orb center=250,100 size=max(10,30)xmix(10,20,0.5)
         assert!(emitted.contains("letter-spacing 4.5"));
         let reparsed = crate::dsl_parse::parse_file(&emitted).unwrap();
         assert_eq!(reparsed.shapes[0].letter_spacing(), Some(4.5));
+    }
+
+    #[test]
+    fn musical_time_values_audio_signals_and_section_sequence_roundtrip() {
+        assert_eq!(TimeValue::parse("4bars").unwrap(), TimeValue::Bars(4.0));
+        assert_eq!(TimeValue::parse("1beat").unwrap(), TimeValue::Beats(1.0));
+        assert!((TimeValue::Bars(2.0).to_seconds(120.0, 4.0) - 4.0).abs() < 1e-9);
+        assert!((TimeValue::Beats(1.0).to_seconds(96.0, 4.0) - 0.625).abs() < 1e-9);
+
+        let src = r#"documentsize 200x100
+
+shape dot template=ellipse
+  fill #ffffff
+
+place orb shape=dot center=100,50 size=(20+40*$stem_chime)x(20+20*$audio_bass)
+  opacity 0.25+0.75*$beat_phase
+
+timeline duration=2bars fps=30 bpm=120 audio="./score.lace"
+  0beats..4beats orb rotation 0deg -> 90deg
+"#;
+        // Static parse (no audio attached) succeeds with zero fallback for stems/audio.
+        let static_scene = crate::dsl_parse::parse_file(src).unwrap();
+        let tl = static_scene.timeline.as_ref().unwrap();
+        assert!((tl.duration - 4.0).abs() < 1e-6);
+        assert_eq!(tl.bpm, Some(120.0));
+        assert_eq!(tl.audio.as_deref(), Some("./score.lace"));
+
+        // Evaluated with live AudioFrameSignals, stems & spectral bands drive geometry.
+        let mut stems = BTreeMap::new();
+        stems.insert("chime".to_string(), 0.75);
+        let sig = Arc::new(AudioFrameSignals {
+            bpm: 120.0,
+            beat: 3.5,
+            bar: 0.875,
+            beat_phase: 0.5,
+            rms: 0.6,
+            peak: 0.8,
+            bass: 0.5,
+            mid: 0.4,
+            high: 0.7,
+            onset: 0.9,
+            stems,
+        });
+        let tc = TimeContext::at_seconds(1.75, 4.0, 30.0).with_audio(Some(sig));
+        let live = evaluate_source_at(src, None, tc, None).unwrap();
+        let SceneNode::Place(p) = &live.nodes[0] else {
+            panic!("expected Place");
+        };
+        assert_eq!(p.size, Some(Dimension { w: 50.0, h: 30.0 }));
+
+        // Sequence with section= and musical transitions roundtrips losslessly.
+        let seq_src = r#"documentsize 1280x720
+
+sequence fps=30 bpm=96 audio="./score.lace"
+  shot "./a.strok" section=intro transition=fade(1beat,#040712)
+  shot "./b.strok" section=signal duration=4bars transition=crossfade(2beats)
+"#;
+        let parsed = crate::dsl_parse::parse_file(seq_src).unwrap();
+        let seq = parsed.sequence.as_ref().unwrap();
+        assert_eq!(seq.bpm, Some(96.0));
+        assert_eq!(seq.shots[0].section.as_deref(), Some("intro"));
+        assert_eq!(seq.shots[1].duration, Some(TimeValue::Bars(4.0)));
+        let emitted = crate::dsl_emit::emit_scene(&parsed);
+        let reparsed = crate::dsl_parse::parse_file(&emitted).unwrap();
+        assert_eq!(parsed.sequence, reparsed.sequence);
     }
 }

@@ -53,8 +53,8 @@ impl Env {
     }
 
     /// Current [`TimeContext`].
-    pub fn time(&self) -> TimeContext {
-        self.time
+    pub fn time(&self) -> &TimeContext {
+        &self.time
     }
 
     /// Bind (or rebind) `name` to `value`.
@@ -63,18 +63,39 @@ impl Env {
     }
 
     /// Look up `name`, preferring explicit user bindings and falling back to
-    /// built-in time variables (`t`, `p`, `frame`, `fps`, `duration`).
+    /// built-in time (`t`, `p`, `frame`, `fps`, `duration`) and musical/audio
+    /// variables (`bpm`, `beat`, `bar`, `beat_phase`, `audio_rms`, `audio_peak`,
+    /// `audio_bass`, `audio_mid`, `audio_high`, `audio_onset`, `stem_<name>`).
     pub fn get(&self, name: &str) -> Option<f64> {
         if let Some(&v) = self.vars.get(name) {
             return Some(v);
         }
+        let audio = self.time.audio.as_deref();
         match name {
             "t" => Some(self.time.t),
             "p" => Some(self.time.progress()),
             "frame" => Some(self.time.frame as f64),
             "fps" => Some(self.time.fps),
             "duration" => Some(self.time.duration),
-            _ => None,
+            "bpm" => Some(audio.map(|a| a.bpm).unwrap_or(120.0)),
+            "beat" => Some(audio.map(|a| a.beat).unwrap_or(self.time.t * 2.0)),
+            "bar" => Some(audio.map(|a| a.bar).unwrap_or(self.time.t * 0.5)),
+            "beat_phase" => Some(
+                audio
+                    .map(|a| a.beat_phase)
+                    .unwrap_or_else(|| (self.time.t * 2.0).rem_euclid(1.0)),
+            ),
+            "audio_rms" => Some(audio.map(|a| a.rms).unwrap_or(0.0)),
+            "audio_peak" => Some(audio.map(|a| a.peak).unwrap_or(0.0)),
+            "audio_bass" => Some(audio.map(|a| a.bass).unwrap_or(0.0)),
+            "audio_mid" => Some(audio.map(|a| a.mid).unwrap_or(0.0)),
+            "audio_high" => Some(audio.map(|a| a.high).unwrap_or(0.0)),
+            "audio_onset" => Some(audio.map(|a| a.onset).unwrap_or(0.0)),
+            _ => name.strip_prefix("stem_").map(|stem| {
+                audio
+                    .and_then(|a| a.stems.get(stem).copied())
+                    .unwrap_or(0.0)
+            }),
         }
     }
 

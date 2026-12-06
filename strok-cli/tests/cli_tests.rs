@@ -2427,3 +2427,184 @@ sequence fps=10
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lovelace_score_drives_sequence_sections_and_stem_reactive_visuals() {
+    let dir = std::env::temp_dir().join(format!(
+        "strok_lovelace_seq_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let shots_dir = dir.join("shots");
+    let audio_dir = dir.join("audio");
+    std::fs::create_dir_all(&shots_dir).unwrap();
+    std::fs::create_dir_all(&audio_dir).unwrap();
+
+    // Real Lovelace score with two named sections and two isolated tracks.
+    std::fs::write(
+        audio_dir.join("score.lace"),
+        r#"
+pattern pad_notes = {
+  D3:2 >> A3:2
+}
+
+pattern chime_notes = {
+  D5:1/2 >> A5:1/2 >> F#5:1/2 >> D6:1/2
+}
+
+synth WarmPad = sine(220hz) -> lpf(1200hz, 0.2)
+synth BrightChime = triangle(440hz) -> hpf(400hz, 0.1)
+
+track pad {
+  WarmPad plays pad_notes
+}
+
+track chime {
+  BrightChime plays chime_notes
+}
+
+section intro {
+  pad
+}
+
+section sparkle {
+  pad
+  chime
+}
+
+song demo {
+  ctx tempo = 120
+  ctx time = 4/4
+  intro
+  sparkle
+}
+
+play(demo)
+"#,
+    )
+    .unwrap();
+
+    // Shot 1 reacts to $stem_pad & $audio_rms.
+    std::fs::write(
+        shots_dir.join("s1.strok"),
+        r#"documentsize 320x180
+
+shape bg template=rectangle
+  fill #060b1c
+
+shape orb template=ellipse
+  fill #38bdf8
+
+place backdrop shape=bg at=0,0 size=320x180
+place halo shape=orb center=160,90 size=(40+40*$stem_pad)x(40+40*$audio_rms)
+"#,
+    )
+    .unwrap();
+
+    // Shot 2 reacts to $stem_chime & $beat_phase.
+    std::fs::write(
+        shots_dir.join("s2.strok"),
+        r#"documentsize 320x180
+
+shape bg template=rectangle
+  fill #120b24
+
+shape star template=ellipse
+  fill #fbbf24
+
+place backdrop shape=bg at=0,0 size=320x180
+place spark shape=star center=160,90 size=(30+60*$stem_chime)x(30+30*$beat_phase)
+"#,
+    )
+    .unwrap();
+
+    let movie_path = dir.join("movie.strok");
+    std::fs::write(
+        &movie_path,
+        r#"documentsize 320x180
+
+sequence fps=10 audio="./audio/score.lace"
+  shot "./shots/s1.strok" section=intro transition=fade(1beat,#040712)
+  shot "./shots/s2.strok" section=sparkle transition=crossfade(1beat)
+"#,
+    )
+    .unwrap();
+
+    // 1. Filmstrip driven directly by Lovelace sections + stems.
+    let strip = dir.join("strip.png");
+    let res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&movie_path)
+        .args([
+            "animate",
+            "--filmstrip",
+            "6",
+            "--out",
+            strip.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run lovelace filmstrip");
+    assert!(
+        res.status.success(),
+        "lovelace filmstrip failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(std::fs::read(&strip)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 2. Render frame in intro vs sparkle — must succeed and differ visually.
+    let f_intro = dir.join("intro.png");
+    let f_sparkle = dir.join("sparkle.png");
+    for (at, out) in [("0.8s", &f_intro), ("3.0s", &f_sparkle)] {
+        let out_res = Command::new(env!("CARGO_BIN_EXE_strok"))
+            .arg("-f")
+            .arg(&movie_path)
+            .args(["render", "--at", at, "--out", out.to_str().unwrap()])
+            .output()
+            .expect("run lovelace render --at");
+        assert!(
+            out_res.status.success(),
+            "lovelace render --at {at} failed: {}",
+            String::from_utf8_lossy(&out_res.stderr)
+        );
+    }
+    let bytes_intro = std::fs::read(&f_intro).unwrap();
+    let bytes_sparkle = std::fs::read(&f_sparkle).unwrap();
+    assert_ne!(bytes_intro, bytes_sparkle);
+
+    // 3. Unknown section name surfaces available Lovelace sections in error message.
+    let bad_movie = dir.join("bad.strok");
+    std::fs::write(
+        &bad_movie,
+        r#"documentsize 320x180
+
+sequence fps=10 audio="./audio/score.lace"
+  shot "./shots/s1.strok" section=nonexistent
+"#,
+    )
+    .unwrap();
+    let bad_res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&bad_movie)
+        .args([
+            "animate",
+            "--filmstrip",
+            "2",
+            "--out",
+            strip.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run bad section");
+    assert!(!bad_res.status.success());
+    let err = String::from_utf8_lossy(&bad_res.stderr);
+    assert!(
+        err.contains("intro") && err.contains("sparkle"),
+        "expected available section names in error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
