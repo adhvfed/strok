@@ -44,4 +44,4 @@ Tools work on `.strok` files on disk and return renders as inline images.
 
 [Language](DSL_SPEC.md) · [CLI](CLI_SPEC.md) · [Contributing](CONTRIBUTING.md)
 
-Apache-2.0 or MIT.
+Licensed under [AGPL-3.0](LICENSE). Commercial licensing available on request.
