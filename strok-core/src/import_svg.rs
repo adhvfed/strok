@@ -1690,6 +1690,7 @@ fn emit_shape_place(
         shape_ref: shape_name,
         position: PlacePosition::At(place.at.0, place.at.1),
         size: place.size.map(|(w, h)| Dimension { w, h }),
+        auto_size: None,
         rotation: None,
         flip: None,
         skew: None,

@@ -1465,25 +1465,25 @@ place p shape=label at=10,20
 }
 
 #[test]
-fn slash_comments_produce_helpful_diagnostic_across_contexts() {
+fn slash_comments_are_accepted_across_contexts() {
     let cases = [
         "// top-level comment
-documentsize 100x100
+documentsize 100x100 // inline comment
 ",
         "documentsize 100x100
-shape s template=rectangle
+shape s template=rectangle // inline shape comment
   // shape comment
   fill #112233
 ",
         "documentsize 100x100
 shape s template=rectangle
-place p shape=s at=0,0 size=10x10
+place p shape=s at=0,0 size=10x10 // inline place comment
   // place comment
 ",
         "documentsize 100x100
 palette
   // palette comment
-  ink #112233
+  ink #112233 // inline color comment
 ",
         "documentsize 100x100
 shape s template=rectangle
@@ -1491,17 +1491,139 @@ repeat i 2
   // repeat comment
   place p shape=s at=0,0 size=10x10
 ",
+        "documentsize 100x100
+shape img template=image
+  src \"https://example.com/a.png\" // keeps URL intact
+place p shape=img at=0,0 size=10x10
+",
     ];
     for src in cases {
-        let err = crate::document::Document::load_str(src)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("comments in .strok start with '#', not '//'"),
-            "source:
-{src}
-got:
-{err}"
-        );
+        let doc = crate::document::Document::load_str(src)
+            .unwrap_or_else(|e| panic!("failed to parse // comments in:\n{src}\nerr: {e}"));
+        assert_eq!(doc.scene.expect("scene").document_size.w, 100.0);
     }
+}
+
+#[test]
+fn whitespace_in_place_and_attr_expressions() {
+    let dsl = r#"
+// Whitespace-tolerant expressions everywhere
+documentsize 1280x720
+let w 600
+let h 300
+let cx 640
+let cy 360
+let e 0.5
+let r 8
+
+shape box template=rectangle
+  fill #223344
+  round-corners $r * 2
+
+shape label template=text
+  content "Hello"
+  letter-spacing 1 + 1.5
+
+place a shape=box at=($cx + 10, $cy - 20) size=$w x $h rotation=(-14 * (1 - $e))deg
+place b shape=box center=($cx, $cy) size=($w * 0.5) x ($h * 0.5) rotation=-10 * (1 - $e) deg
+place c shape=box at=$cx - 50, $cy + 40 size=100 x 80
+place d shape=box at=10, 20 size=400 x auto
+place e shape=box center=640, 360 size=auto x 200
+place f shape=box at=0,0 size=auto
+"#;
+    let scene = parse_file(dsl).expect("parse whitespace expressions");
+    let find_place = |name: &str| match scene.find_node(name) {
+        Some(SceneNode::Place(p)) => p.clone(),
+        other => panic!("expected Place {name}, got {other:?}"),
+    };
+
+    let pa = find_place("a");
+    assert_eq!(pa.position, PlacePosition::At(650.0, 340.0));
+    assert_eq!(pa.size, Some(Dimension { w: 600.0, h: 300.0 }));
+    assert!((pa.rotation.unwrap().0 - (-7.0)).abs() < 1e-6);
+
+    let pb = find_place("b");
+    assert_eq!(pb.position, PlacePosition::At(490.0, 285.0));
+    assert_eq!(pb.size, Some(Dimension { w: 300.0, h: 150.0 }));
+    assert!((pb.rotation.unwrap().0 - (-5.0)).abs() < 1e-6);
+
+    let pc = find_place("c");
+    assert_eq!(pc.position, PlacePosition::At(590.0, 400.0));
+    assert_eq!(pc.size, Some(Dimension { w: 100.0, h: 80.0 }));
+
+    let pd = find_place("d");
+    assert_eq!(pd.position, PlacePosition::At(10.0, 20.0));
+    assert_eq!(pd.size, None);
+    assert_eq!(pd.auto_size, Some(AutoSize::FitWidth(400.0)));
+
+    let pe = find_place("e");
+    assert_eq!(pe.position, PlacePosition::At(640.0, 360.0));
+    assert_eq!(pe.align, Some(BboxAnchor::Center));
+    assert_eq!(pe.auto_size, Some(AutoSize::FitHeight(200.0)));
+
+    let pf = find_place("f");
+    assert_eq!(pf.auto_size, Some(AutoSize::Native));
+
+    // Auto-size forms round-trip cleanly through emit -> parse.
+    let emitted = crate::dsl_emit::emit_scene(&scene);
+    assert!(emitted.contains("size=400xauto"));
+    assert!(emitted.contains("size=autox200"));
+    assert!(emitted.contains("size=auto"));
+    let reparsed = parse_file(&emitted).expect("reparse emitted auto_size");
+    assert_eq!(scene, reparsed);
+}
+
+#[test]
+fn auto_aspect_media_resolves_from_image_and_crop_and_anchors() {
+    // Write a temporary 400x200 SVG image to probe.
+    let dir = std::env::temp_dir().join(format!("strok_auto_aspect_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let img_path = dir.join("banner.svg");
+    std::fs::write(
+        &img_path,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"><rect width="400" height="200" fill="red"/></svg>"#,
+    )
+    .expect("write svg");
+
+    let dsl = format!(
+        r#"
+documentsize 1280x720
+shape img template=image
+  src "{}"
+shape badge template=rectangle
+  fill #112233
+
+// Full 400x200 (2:1) at width=800 -> 800x400, centered at 640,360 -> at 240,160
+place full shape=img center=640,360 size=800xauto
+
+// Cropped to half width (200x200 = 1:1) at height=300 -> 300x300
+place square shape=img at=0,0 size=autox300
+  crop 0.25,0,0.5,1
+
+// Placed below `full` with gap=20 -> y = 160 + 400 + 20 = 580
+place sub shape=badge below=full gap=20 size=100x20
+"#,
+        img_path.display()
+    );
+    let scene = parse_file(&dsl).expect("parse auto-aspect media");
+    let svg = crate::resolve::resolve_scene(&scene);
+    let bboxes = crate::resolve::element_bboxes(&scene);
+
+    let fb = bboxes.get("full").expect("full bbox");
+    assert!((fb.0 - 240.0).abs() < 1e-3, "full min_x: {:?}", fb);
+    assert!((fb.1 - 160.0).abs() < 1e-3, "full min_y: {:?}", fb);
+    assert!((fb.2 - 1040.0).abs() < 1e-3, "full max_x: {:?}", fb);
+    assert!((fb.3 - 560.0).abs() < 1e-3, "full max_y: {:?}", fb);
+
+    let sb = bboxes.get("square").expect("square bbox");
+    assert!((sb.2 - 300.0).abs() < 1e-3, "square w: {:?}", sb);
+    assert!((sb.3 - 300.0).abs() < 1e-3, "square h: {:?}", sb);
+
+    let sub = bboxes.get("sub").expect("sub bbox");
+    assert!((sub.1 - 580.0).abs() < 1e-3, "sub below full y: {:?}", sub);
+
+    assert!(svg.contains(r#"width="800" height="400""#));
+    assert!(svg.contains(r#"width="300" height="300""#));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

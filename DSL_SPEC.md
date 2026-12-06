@@ -35,9 +35,10 @@ The `documentsize` line declares canvas dimensions. Everything else is either a 
 
 ```
 # This is a line comment
+// C-style line comments are also supported (matching Lovelace `.lace` files)
 ```
 
-Lines starting with `#` are comments. There are no block comments.
+Both `#` and `//` start line comments (full-line or inline, outside quoted strings; `#rrggbb`/`#rrggbbaa` hex colors and `://` URL schemes are preserved). There are no block comments.
 
 ### Whitespace
 
@@ -353,10 +354,13 @@ applyeffect taper start=100% end=0%
 Places a shape instance in the scene:
 
 ```
-place <name> shape=<ref> at=x,y [size=WxH] [rotation=45deg] [flip=x|y|xy] [skew=deg|degx,degy] [clip=<shape>[,<shape>…]] [mask=<shape>] [textpath=<place>]
+place <name> shape=<ref> at=x,y [size=WxH|Wxauto|autoxH|auto] [rotation=45deg] [flip=x|y|xy] [skew=deg|degx,degy] [clip=<shape>[,<shape>…]] [mask=<shape>] [textpath=<place>]
 ```
 
 Shapes render in file order — last placed = on top.
+
+- **Auto-aspect sizing**: `size=Wxauto`, `size=autoxH`, and `size=auto` derive the missing dimension(s) from the placed media's intrinsic pixel dimensions (accounting for any `crop`) or a vector shape's natural bounding box. Works with `center=`, `align=`, `below=`, and `above=`.
+- **Whitespace in expressions**: Spaces are allowed inside parenthesized expressions (`at=($cx + 10, $cy - 20)`, `rotation=(-14 * (1 - $e))deg`), around commas (`at=100, 200`), around `size=`'s `x` separator (`size=$w x $h`, `size=1152 x auto`), and around infix arithmetic operators (`+`, `-`, `*`, `/`).
 
 #### Text on a path (C5 / E2.7)
 
@@ -1045,4 +1049,4 @@ sequence fps=30 audio="./audio/score.lace"
   - Musical clock: `$bpm`, `$beat`, `$bar`, `$beat_phase` (`0..1`)
   - Spectral & dynamics (`0..1`): `$audio_rms`, `$audio_peak`, `$audio_bass`,
     `$audio_mid`, `$audio_high`, `$audio_onset`
-  - Isolated per-track Lovelace stems (`0..1`): `$stem_<track_name>`
+  - Isolated Lovelace stems (`0..1`): per-track `$stem_<track_name>`, cross-section group `$stem_<group_name>`, and post-FX mixing bus `$stem_<bus_name>`

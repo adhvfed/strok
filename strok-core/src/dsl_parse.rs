@@ -350,8 +350,9 @@ fn tokenize_lines(input: &str) -> Vec<Line> {
     lines
 }
 
-/// Find the position of a comment start (`#`) that is neither inside a
-/// double-quoted string nor a `#rrggbb`/`#rrggbbaa` hex color literal.
+/// Find the position of a comment start (`#` or `//`) that is neither inside a
+/// double-quoted string, a `#rrggbb`/`#rrggbbaa` hex color literal, nor a URL
+/// scheme separator (`://`).
 fn find_comment_start(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
     let first_non_ws = bytes.iter().position(|b| !b.is_ascii_whitespace());
@@ -363,35 +364,47 @@ fn find_comment_start(line: &str) -> Option<usize> {
             i += 1;
             continue;
         }
-        if !in_quotes && bytes[i] == b'#' {
-            // A `#` starting a line is always a comment (no DSL statement begins
-            // with a hex color — avoids mistaking `#facade` or `#deadbeef` comments
-            // for color literals).
-            if first_non_ws == Some(i) {
+        if !in_quotes {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                // Skip `://` scheme separator in unquoted URLs.
+                if i > 0 && bytes[i - 1] == b':' {
+                    i += 2;
+                    continue;
+                }
                 return Some(i);
             }
-            // Check if this is a hex color: # followed by 6 or 8 hex digits.
-            let rest = &line[i + 1..];
-            let hex_len = rest.chars().take_while(|c| c.is_ascii_hexdigit()).count();
-            if hex_len == 6 || hex_len == 8 {
-                // This is a color literal, skip it
-                i += 1 + hex_len;
-                continue;
+            if bytes[i] == b'#' {
+                // A `#` starting a line is always a comment (no DSL statement begins
+                // with a hex color — avoids mistaking `#facade` or `#deadbeef` comments
+                // for color literals).
+                if first_non_ws == Some(i) {
+                    return Some(i);
+                }
+                // Check if this is a hex color: # followed by 6 or 8 hex digits.
+                let rest = &line[i + 1..];
+                let hex_len = rest.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+                if hex_len == 6 || hex_len == 8 {
+                    // This is a color literal, skip it
+                    i += 1 + hex_len;
+                    continue;
+                }
+                return Some(i);
             }
-            return Some(i);
         }
         i += 1;
     }
     None
 }
 
-/// Tokenize a single line into whitespace-separated tokens,
-/// respecting `key=value` as a single token, `x,y` as a single token,
-/// and `"quoted strings"` as a single token (with quotes preserved).
+/// Tokenize a single line into whitespace-separated tokens, respecting
+/// `"quoted strings"` (with quotes preserved) and balanced `(...)` parenthesized
+/// expressions (so spaces inside `at=($x + 10, $y - 20)` or
+/// `rotation=(-14 * (1 - $e))deg` stay attached to their token).
 fn tokenize_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut chars = line.chars().peekable();
     let mut current = String::new();
+    let mut paren_depth: usize = 0;
 
     while let Some(&ch) = chars.peek() {
         if ch == '"' {
@@ -405,7 +418,15 @@ fn tokenize_line(line: &str) -> Vec<String> {
                     break;
                 }
             }
-        } else if ch.is_whitespace() {
+        } else if ch == '(' {
+            paren_depth += 1;
+            current.push(ch);
+            chars.next();
+        } else if ch == ')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            current.push(ch);
+            chars.next();
+        } else if ch.is_whitespace() && paren_depth == 0 {
             if !current.is_empty() {
                 tokens.push(std::mem::take(&mut current));
             }
@@ -717,21 +738,8 @@ impl LineParser {
     }
 }
 
-/// If a line starts with `//`, build a targeted diagnostic reminding the
-/// author that `.strok` comments use `#`, not `//`.
-fn slash_comment_diag(line: &Line) -> Option<Diagnostic> {
-    if line.tokens.first().is_some_and(|t| t.starts_with("//")) {
-        Some(line.diag(0, "comments in .strok start with '#', not '//'"))
-    } else {
-        None
-    }
-}
-
 /// Diagnostic for an unknown top-level keyword, with a "did you mean" hint.
 fn top_level_keyword_diag(line: &Line, keyword: &str) -> Diagnostic {
-    if let Some(d) = slash_comment_diag(line) {
-        return d;
-    }
     let mut d = line.diag(0, format!("unexpected top-level keyword '{}'", keyword));
     if let Some(s) = suggest(keyword, TOP_LEVEL_KEYWORDS) {
         d = d.with_suggestion(s);
@@ -834,9 +842,6 @@ fn parse_shape_line(line: &Line, body: &[Line], env: &Env) -> Result<Shape> {
             "crop" => shape.operations.push(parse_media_crop(body_line, env)?),
             "applyeffect" => shape.effects.push(parse_effect(body_line)?),
             _ => {
-                if let Some(d) = slash_comment_diag(body_line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 let mut d =
                     body_line.diag(0, format!("unknown operation '{}' in shape block", keyword));
                 if let Some(s) = suggest(keyword, SHAPE_OPS) {
@@ -1187,7 +1192,8 @@ fn parse_round_corners(line: &Line, env: &Env) -> Result<Operation> {
             radii: CornerRadii::PerCorner(list),
         });
     }
-    let radius = eval_scalar_l(line, &line.tokens[1], env)?;
+    let expr = line.tokens[1..].join(" ");
+    let radius = eval_scalar_l(line, &expr, env)?;
     Ok(Operation::RoundCorners {
         radii: CornerRadii::uniform(radius),
     })
@@ -1315,11 +1321,8 @@ fn parse_letter_spacing(line: &Line, env: &Env) -> Result<Operation> {
     if line.tokens.len() < 2 {
         return Err(parse_err(line, "letter-spacing requires a numeric value"));
     }
-    Ok(Operation::LetterSpacing(eval_scalar_l(
-        line,
-        &line.tokens[1],
-        env,
-    )?))
+    let expr = line.tokens[1..].join(" ");
+    Ok(Operation::LetterSpacing(eval_scalar_l(line, &expr, env)?))
 }
 
 fn parse_text_anchor(line: &Line) -> Result<Operation> {
@@ -1761,9 +1764,6 @@ fn parse_boolean_block(line: &Line, body: &[Line], env: &Env) -> Result<Boolean>
             "opacity" => operations.push(parse_opacity(body_line, env)?),
             "blur" => operations.push(parse_blur(body_line, env)?),
             keyword => {
-                if let Some(d) = slash_comment_diag(body_line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 return Err(parse_err(
                     body_line,
                     &format!(
@@ -1831,9 +1831,6 @@ fn parse_link_line(line: &Line, body: &[Line], env: &Env) -> Result<(Link, Shape
             "text-anchor" => operations.push(parse_text_anchor(body_line)?),
             "applyeffect" => effects.push(parse_effect(body_line)?),
             _ => {
-                if let Some(d) = slash_comment_diag(body_line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 return Err(StrokError::ParseError(format!(
                     "unexpected override '{}' in createlink (line {})\n\n\
 Valid overrides: fill  stroke  stroke-width  stroke-linecap  stroke-linejoin\n\
@@ -1888,9 +1885,6 @@ fn parse_use_line(line: &Line) -> Result<Import> {
 fn parse_palette_tokens(body: &[Line]) -> Result<Vec<(String, String)>> {
     let mut tokens = Vec::new();
     for line in body {
-        if let Some(d) = slash_comment_diag(line) {
-            return Err(StrokError::ParseDiagnostics(vec![d]));
-        }
         if line.tokens.len() < 2 {
             return Err(parse_err(
                 line,
@@ -1935,9 +1929,6 @@ fn parse_palette_tokens(body: &[Line]) -> Result<Vec<(String, String)>> {
 fn parse_tokens_body(body: &[Line]) -> Result<Vec<DesignToken>> {
     let mut tokens = Vec::new();
     for line in body {
-        if let Some(d) = slash_comment_diag(line) {
-            return Err(StrokError::ParseDiagnostics(vec![d]));
-        }
         if line.tokens.len() < 2 {
             return Err(parse_err(
                 line,
@@ -2102,9 +2093,6 @@ fn parse_container_body(
             )?)),
             "instance" => children.push(SceneNode::Instance(parse_instance_line(body_line, env)?)),
             _ => {
-                if let Some(d) = slash_comment_diag(body_line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 return Err(parse_err(
                     body_line,
                     &format!(
@@ -2515,9 +2503,6 @@ fn parse_defaults_body(body: &[Line]) -> Result<Vec<Operation>> {
             "blur" => ops.push(parse_blur(line, &empty_env)?),
             "text-anchor" => ops.push(parse_text_anchor(line)?),
             _ => {
-                if let Some(d) = slash_comment_diag(line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 return Err(StrokError::ParseError(format!(
                     "unexpected '{}' in defaults block (line {})\n\n\
 Defaults accept attribute operations only:\n  \
@@ -2533,15 +2518,99 @@ stroke-dasharray  opacity  blur  text-anchor",
 
 // ── KV attribute helpers ──────────────────────────────────────────────
 
-/// Parse `key=value` pairs from a token slice into a map.
+/// Find the byte index of a top-level `=` (outside quotes and parentheses).
+fn top_level_eq_pos(token: &str) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_quotes = false;
+    for (idx, ch) in token.char_indices() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => depth = depth.saturating_sub(1),
+            '=' if !in_quotes && depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a `key=value` fragment ends with an incomplete separator/operator
+/// that expects the next token as its right-hand side.
+fn kv_val_expects_rhs(key: &str, val: &str) -> bool {
+    let trimmed = val.trim_end();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if matches!(
+        trimmed.as_bytes().last(),
+        Some(b',' | b'+' | b'-' | b'*' | b'/')
+    ) {
+        return true;
+    }
+    if key == "size" {
+        if let Some((_, rhs)) = split_top_level_dim_x(trimmed) {
+            if rhs.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse `key=value` pairs from a token slice into a map, tolerating spaces
+/// around `,`, arithmetic infix operators (`+`, `-`, `*`, `/`), `size=` `x`
+/// separators (`size=$w x $h`, `size=1152 x auto`), and trailing `deg` on
+/// `rotation=`.
 fn parse_kv_attrs(tokens: &[String]) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
+    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut last_key: Option<String> = None;
+    let mut expect_rhs = false;
+
     for token in tokens {
-        if let Some(eq_pos) = token.find('=') {
+        if let Some(eq_pos) = top_level_eq_pos(token) {
             let key = &token[..eq_pos];
             let value = &token[eq_pos + 1..];
-            map.insert(key.to_string(), value.to_string());
-        } else if token
+            if !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                let v = value.to_string();
+                expect_rhs = kv_val_expects_rhs(key, &v);
+                map.insert(key.to_string(), v);
+                last_key = Some(key.to_string());
+                continue;
+            }
+        }
+
+        if let Some(ref k) = last_key {
+            let is_dim_x = k == "size"
+                && (token == "x"
+                    || (token.starts_with('x')
+                        && token.len() > 1
+                        && token.as_bytes()[1].is_ascii_digit()));
+            let is_rot_deg = k == "rotation" && token == "deg";
+            let is_infix_op = matches!(token.as_str(), "+" | "-" | "*" | "/");
+            let starts_continuation = token.starts_with(',')
+                || token.starts_with('+')
+                || token.starts_with('*')
+                || token.starts_with('/');
+            if expect_rhs || is_dim_x || is_rot_deg || is_infix_op || starts_continuation {
+                if let Some(val) = map.get_mut(k) {
+                    if !val.is_empty() && !is_rot_deg {
+                        val.push(' ');
+                    }
+                    val.push_str(token);
+                    expect_rhs = is_infix_op || kv_val_expects_rhs(k, val);
+                    continue;
+                }
+            }
+        }
+
+        last_key = None;
+        expect_rhs = false;
+
+        if token
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic())
@@ -2673,9 +2742,38 @@ fn split_top_level_dim_x(s: &str) -> Option<(&str, &str)> {
     split_at.map(|i| (&s[..i], &s[i + 1..]))
 }
 
+/// If `s` is wrapped in a single matching pair of outer parentheses `( ... )`,
+/// return the inner slice. Leaves `(a), (b)` intact because depth returns to 0
+/// before the end.
+fn strip_enclosing_parens(s: &str) -> &str {
+    let trimmed = s.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let mut depth: usize = 0;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    if idx == trimmed.len() - 1 {
+                        return trimmed[1..trimmed.len() - 1].trim();
+                    }
+                    return trimmed;
+                }
+            }
+            _ => {}
+        }
+    }
+    trimmed
+}
+
 /// Evaluate an `x,y` coordinate pair where each component may be an expression.
+/// Accepts optional outer parentheses like `at=(640, 360)`.
 fn eval_coord(line: &Line, s: &str, env: &Env) -> Result<(f64, f64)> {
-    let Some((x_raw, y_raw)) = split_top_level_comma(s) else {
+    let inner = strip_enclosing_parens(s);
+    let Some((x_raw, y_raw)) = split_top_level_comma(inner) else {
         return Err(parse_err(
             line,
             &format!("expected PointCoord (x,y), got '{}'", s),
@@ -2687,6 +2785,49 @@ fn eval_coord(line: &Line, s: &str, env: &Env) -> Result<(f64, f64)> {
     ))
 }
 
+/// Parsed `size=` value on a `place` statement: either explicit `WxH` or an
+/// aspect-preserving `auto` form (`Wxauto`, `autoxH`, `auto`).
+pub(super) enum ParsedPlaceSize {
+    Fixed(Dimension),
+    Auto(AutoSize),
+}
+
+/// Evaluate a `place` `size=` attribute, supporting fixed `WxH` expressions as
+/// well as `Wxauto`, `autoxH`, and `auto` (or `autoxauto`).
+fn eval_place_size(line: &Line, s: &str, env: &Env) -> Result<ParsedPlaceSize> {
+    let trimmed = s.trim();
+    if trimmed == "auto" {
+        return Ok(ParsedPlaceSize::Auto(AutoSize::Native));
+    }
+    if let Ok(d) = Dimension::parse(trimmed) {
+        return Ok(ParsedPlaceSize::Fixed(d));
+    }
+    let Some((w_raw, h_raw)) = split_top_level_dim_x(trimmed) else {
+        return Err(parse_err(
+            line,
+            &format!(
+                "expected Dimension (WxH, Wxauto, autoxH, or auto), got '{}'",
+                s
+            ),
+        ));
+    };
+    let w_t = w_raw.trim();
+    let h_t = h_raw.trim();
+    match (w_t == "auto", h_t == "auto") {
+        (true, true) => Ok(ParsedPlaceSize::Auto(AutoSize::Native)),
+        (false, true) => Ok(ParsedPlaceSize::Auto(AutoSize::FitWidth(eval_scalar_l(
+            line, w_t, env,
+        )?))),
+        (true, false) => Ok(ParsedPlaceSize::Auto(AutoSize::FitHeight(eval_scalar_l(
+            line, h_t, env,
+        )?))),
+        (false, false) => Ok(ParsedPlaceSize::Fixed(Dimension {
+            w: eval_scalar_l(line, w_t, env)?,
+            h: eval_scalar_l(line, h_t, env)?,
+        })),
+    }
+}
+
 /// Evaluate a `WxH` dimension where each component may be an expression. Plain
 /// `WxH` fast-paths through [`Dimension::parse`] (byte-identical round-trip); an
 /// expression form splits on top-level `x`. **Caveat:** because the separator
@@ -2694,10 +2835,11 @@ fn eval_coord(line: &Line, s: &str, env: &Env) -> Result<(f64, f64)> {
 /// containing a literal `x` (other than `$x`) — write `$w*2` rather than
 /// `$boxwidth` in a `size=` expression.
 fn eval_dimension(line: &Line, s: &str, env: &Env) -> Result<Dimension> {
-    if let Ok(d) = Dimension::parse(s) {
+    let trimmed = s.trim();
+    if let Ok(d) = Dimension::parse(trimmed) {
         return Ok(d);
     }
-    let Some((w_raw, h_raw)) = split_top_level_dim_x(s) else {
+    let Some((w_raw, h_raw)) = split_top_level_dim_x(trimmed) else {
         return Err(parse_err(
             line,
             &format!("expected Dimension (WxH), got '{}'", s),
@@ -2791,9 +2933,6 @@ fn parse_timeline_block(line: &Line, body: &[Line], env: &Env) -> Result<Timelin
     for body_line in body {
         if body_line.tokens.is_empty() {
             continue;
-        }
-        if let Some(d) = slash_comment_diag(body_line) {
-            return Err(StrokError::ParseDiagnostics(vec![d]));
         }
         tracks.push(parse_timeline_track(body_line, env, effective_bpm)?);
     }
@@ -3047,9 +3186,6 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
         if body_line.tokens.is_empty() {
             continue;
         }
-        if let Some(d) = slash_comment_diag(body_line) {
-            return Err(StrokError::ParseDiagnostics(vec![d]));
-        }
         if body_line.tokens[0] != "shot" {
             return Err(parse_err(
                 body_line,
@@ -3127,10 +3263,11 @@ fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
 /// [`Rotation::parse`]; anything else is a unitless expression (no `deg` suffix
 /// on an expression — the suffix is only valid after a plain number).
 fn eval_rotation(line: &Line, v: &str, env: &Env) -> Result<Rotation> {
-    if let Ok(r) = Rotation::parse(v) {
+    let trimmed = v.trim();
+    if let Ok(r) = Rotation::parse(trimmed) {
         return Ok(r);
     }
-    let expr = v.strip_suffix("deg").unwrap_or(v);
+    let expr = trimmed.strip_suffix("deg").unwrap_or(trimmed).trim();
     Ok(Rotation(eval_scalar_l(line, expr, env)?))
 }
 
@@ -3369,9 +3506,6 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
             context.repeat_expanded,
         )?,
         keyword => {
-            if let Some(d) = slash_comment_diag(line) {
-                return Err(StrokError::ParseDiagnostics(vec![d]));
-            }
             return Err(parse_err(
                 line,
                 &format!(

@@ -473,13 +473,14 @@ pub fn placed_document_d_with_bboxes(
     }
     let (geometry_shape, _attr_shape) = find_link_source_shape(scene, shape);
     let coord_space = (scene.document_size.w, scene.document_size.h);
-    let mut pd = resolve_place_geometry(geometry_shape, coord_space, place.size);
+    let eff_size = effective_vector_size(geometry_shape, coord_space, place);
+    let mut pd = resolve_place_geometry(geometry_shape, coord_space, eff_size);
     apply_effects(&mut pd, &geometry_shape.effects);
 
-    let (pos_x, pos_y) = resolve_position(scene, place, &pd, bboxes);
+    let (pos_x, pos_y) = resolve_position_with_size(scene, place, &pd, bboxes, eff_size);
     let placement = Placement {
         at: (pos_x, pos_y),
-        size: place.size.map(|d| (d.w, d.h)),
+        size: eff_size.map(|d| (d.w, d.h)),
         flip: place.flip.map(convert_flip),
     };
     let mut d = path_data_to_svg_d(&pd, Some(&placement));
@@ -881,7 +882,8 @@ fn resolve_place(
     let (geometry_shape, attr_shape) = find_link_source_shape(scene, shape);
 
     let coord_space = (scene.document_size.w, scene.document_size.h);
-    let mut pd = resolve_place_geometry(geometry_shape, coord_space, place.size);
+    let eff_size = effective_vector_size(geometry_shape, coord_space, place);
+    let mut pd = resolve_place_geometry(geometry_shape, coord_space, eff_size);
     apply_effects(&mut pd, &geometry_shape.effects);
     apply_effects(&mut pd, &attr_shape.effects);
 
@@ -904,11 +906,11 @@ fn resolve_place(
     let blur = resolve_blur(&place.overrides, attr_shape, &scene.defaults);
 
     // Resolve position (with anchor support)
-    let (pos_x, pos_y) = resolve_position(scene, place, &pd, bboxes);
+    let (pos_x, pos_y) = resolve_position_with_size(scene, place, &pd, bboxes, eff_size);
 
     let placement = Some(Placement {
         at: (pos_x, pos_y),
-        size: place.size.map(|d| (d.w, d.h)),
+        size: eff_size.map(|d| (d.w, d.h)),
         flip: place.flip.map(convert_flip),
     });
 
@@ -1219,16 +1221,49 @@ fn resolve_media_place(
         .unwrap_or(0.0)
         .max(0.0);
 
+    // Resolve relative src against scene.runtime.base_dir before sizing so
+    // `size=Wxauto` / `size=autoxH` / `size=auto` can probe intrinsic dimensions.
+    let is_remote = raw_src.starts_with("http://")
+        || raw_src.starts_with("https://")
+        || raw_src.starts_with("data:");
+    let resolved_path_str = if !is_remote && !std::path::Path::new(raw_src).is_absolute() {
+        if let Some(ref dir) = scene.runtime.base_dir {
+            let joined = dir.join(raw_src);
+            joined.to_string_lossy().into_owned()
+        } else {
+            raw_src.to_string()
+        }
+    } else {
+        raw_src.to_string()
+    };
+
     let coord_space = (scene.document_size.w, scene.document_size.h);
     let pd = shape.resolve(coord_space);
-    let (pos_x, pos_y) = resolve_position(scene, place, &pd, bboxes);
-    let (w, h) = place
-        .size
-        .map(|d| (d.w, d.h))
-        .unwrap_or((scene.document_size.w, scene.document_size.h));
+    let (w, h) = if let Some(d) = place.size {
+        (d.w, d.h)
+    } else if let Some(auto) = place.auto_size {
+        let intrinsic = if !is_remote {
+            crate::media_probe::probe_media_dimensions(std::path::Path::new(&resolved_path_str))
+                .map(|(iw, ih)| {
+                    if let Some((_, _, cw, ch)) = crop {
+                        (iw * cw, ih * ch)
+                    } else {
+                        (iw, ih)
+                    }
+                })
+        } else {
+            None
+        };
+        resolve_auto_dimensions(auto, intrinsic, coord_space)
+    } else {
+        coord_space
+    };
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+
+    let (pos_x, pos_y) =
+        resolve_position_with_size(scene, place, &pd, bboxes, Some(types::Dimension { w, h }));
 
     let placement = Placement {
         at: (pos_x, pos_y),
@@ -1259,27 +1294,11 @@ fn resolve_media_place(
         });
     }
 
-    let mut bbox = (pos_x, pos_y, w, h);
+    let mut bbox = (pos_x, pos_y, pos_x + w, pos_y + h);
     if let Some(ref t) = transform {
         bbox = crate::attrs::transform_bbox(t, bbox.0, bbox.1, bbox.2, bbox.3);
     }
     bboxes.insert(place.name.clone(), bbox);
-
-    // Resolve relative src against scene.runtime.base_dir for internal media URIs.
-    let resolved_path_str = if !raw_src.starts_with("http://")
-        && !raw_src.starts_with("https://")
-        && !raw_src.starts_with("data:")
-        && !std::path::Path::new(raw_src).is_absolute()
-    {
-        if let Some(ref dir) = scene.runtime.base_dir {
-            let joined = dir.join(raw_src);
-            joined.to_string_lossy().into_owned()
-        } else {
-            raw_src.to_string()
-        }
-    } else {
-        raw_src.to_string()
-    };
 
     let href = if shape.is_video() {
         let clip_t = (from_secs + scene.runtime.eval_time * speed).max(0.0);
@@ -1598,12 +1617,59 @@ fn resolve_text_place(
 
 // ── Position resolution with anchor support ──────────────────────────
 
+/// Compute concrete `(width, height)` for an [`AutoSize`] given intrinsic
+/// `(iw, ih)` dimensions (or `fallback` when intrinsic dimensions are unknown).
+fn resolve_auto_dimensions(
+    auto: AutoSize,
+    intrinsic: Option<(f64, f64)>,
+    fallback: (f64, f64),
+) -> (f64, f64) {
+    let (iw, ih) = intrinsic
+        .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+        .unwrap_or(fallback);
+    match auto {
+        AutoSize::FitWidth(w) => (w, w * ih / iw),
+        AutoSize::FitHeight(h) => (h * iw / ih, h),
+        AutoSize::Native => (iw, ih),
+    }
+}
+
+/// Effective target [`Dimension`] for a vector `Place`, resolving `auto_size`
+/// against the shape's natural bounding box when present.
+fn effective_vector_size(
+    geometry_shape: &Shape,
+    coord_space: (f64, f64),
+    place: &Place,
+) -> Option<types::Dimension> {
+    if let Some(size) = place.size {
+        return Some(size);
+    }
+    let auto = place.auto_size?;
+    let natural_pd = geometry_shape.resolve(coord_space);
+    let nb = natural_bbox(&natural_pd);
+    let nat = (nb.2 - nb.0, nb.3 - nb.1);
+    let (w, h) = resolve_auto_dimensions(auto, Some(nat), coord_space);
+    Some(types::Dimension { w, h })
+}
+
 /// Resolve the (x, y) position for a place, considering anchors.
 fn resolve_position(
     scene: &Scene,
     place: &Place,
     pd: &PathData,
     bboxes: &HashMap<String, Bbox>,
+) -> (f64, f64) {
+    resolve_position_with_size(scene, place, pd, bboxes, place.size)
+}
+
+/// Resolve the (x, y) position for a place using an already-resolved effective
+/// `size` (so `auto_size` placements align and anchor accurately).
+fn resolve_position_with_size(
+    scene: &Scene,
+    place: &Place,
+    pd: &PathData,
+    bboxes: &HashMap<String, Bbox>,
+    effective_size: Option<types::Dimension>,
 ) -> (f64, f64) {
     let base_pos = match &place.position {
         PlacePosition::At(x, y) => (*x, *y),
@@ -1660,7 +1726,7 @@ fn resolve_position(
                     };
                     let self_bbox = natural_bbox(pd);
                     let self_h = self_bbox.3 - self_bbox.1;
-                    let scale_h = place.size.map(|d| d.h).unwrap_or(self_h);
+                    let scale_h = effective_size.map(|d| d.h).unwrap_or(self_h);
                     let y = target_bbox.1 - gap - scale_h;
                     (x, y)
                 } else {
@@ -1678,7 +1744,7 @@ fn resolve_position(
         let self_bbox = natural_bbox(pd);
         let nat_w = self_bbox.2 - self_bbox.0;
         let nat_h = self_bbox.3 - self_bbox.1;
-        let (sw, sh) = if let Some(size) = place.size {
+        let (sw, sh) = if let Some(size) = effective_size {
             (size.w, size.h)
         } else {
             (nat_w, nat_h)

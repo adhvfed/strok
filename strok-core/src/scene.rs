@@ -357,6 +357,7 @@ impl Scene {
             shape_ref: shape_name.to_string(),
             position: PlacePosition::At(0.0, 0.0),
             size: None,
+            auto_size: None,
             rotation: None,
             flip: None,
             skew: None,
@@ -525,6 +526,20 @@ impl std::fmt::Display for BboxAnchor {
     }
 }
 
+/// Auto-aspect sizing specification (`size=Wxauto`, `size=autoxH`, `size=auto`).
+///
+/// Resolved during SVG generation against the placed media's intrinsic pixel
+/// dimensions (after any `crop`) or a vector shape's natural bounding box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AutoSize {
+    /// Fixed width, height derived from intrinsic aspect ratio (`size=Wxauto`).
+    FitWidth(f64),
+    /// Fixed height, width derived from intrinsic aspect ratio (`size=autoxH`).
+    FitHeight(f64),
+    /// Native (or cropped native) intrinsic dimensions (`size=auto`).
+    Native,
+}
+
 /// A shape instance placed in the scene.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Place {
@@ -532,6 +547,9 @@ pub struct Place {
     pub shape_ref: String,
     pub position: PlacePosition,
     pub size: Option<Dimension>,
+    /// Auto-aspect size specification (`size=Wxauto`, `size=autoxH`, `size=auto`).
+    /// Mutually exclusive with `size: Some(...)`.
+    pub auto_size: Option<AutoSize>,
     pub rotation: Option<Rotation>,
     pub flip: Option<Flip>,
     /// Skew in degrees `(x, y)` (E2.3). Applied about the place's center, like
@@ -645,6 +663,7 @@ mod tests {
                     shape_ref: "petal".to_string(),
                     position: PlacePosition::At(100.0, 100.0),
                     size: None,
+                    auto_size: None,
                     rotation: None,
                     flip: None,
                     skew: None,
@@ -729,6 +748,7 @@ mod tests {
             shape_ref: "badge".to_string(),
             position: PlacePosition::At(10.0, 10.0),
             size: None,
+            auto_size: None,
             rotation: None,
             flip: None,
             skew: None,

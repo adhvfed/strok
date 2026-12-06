@@ -2155,10 +2155,14 @@ fn render_scheme_default_and_base_with_token_gradients() {
 }
 
 #[test]
-fn render_slash_comment_gives_helpful_error() {
+fn render_accepts_slash_comments() {
     let strok_path = write_temp_strok(
-        "// wrong comment style
-documentsize 64x64
+        "// C-style comment matching Lovelace
+documentsize 64x64 // inline comment
+shape bg template=rectangle
+  // inside shape
+  fill #223344
+place bg shape=bg at=0, 0 size=64 x 64
 ",
     );
     let out = temp_path("png");
@@ -2168,12 +2172,12 @@ documentsize 64x64
         .args(["render", "--out", out.to_str().unwrap()])
         .output()
         .expect("run strok");
-    assert!(!res.status.success());
-    let stderr = String::from_utf8_lossy(&res.stderr);
     assert!(
-        stderr.contains("comments in .strok start with '#', not '//'"),
-        "expected helpful comment hint, got: {stderr}"
+        res.status.success(),
+        "expected // comments to render cleanly, stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
     );
+    assert!(out.exists());
     cleanup(&strok_path);
     cleanup(&out);
 }

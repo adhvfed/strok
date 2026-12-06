@@ -372,6 +372,7 @@ fn place_strategy(shape_names: Vec<String>) -> impl Strategy<Value = Place> {
                 shape_ref,
                 position,
                 size: size.map(|(w, h)| Dimension { w, h }),
+                auto_size: None,
                 rotation,
                 flip,
                 skew,

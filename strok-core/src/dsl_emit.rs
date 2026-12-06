@@ -589,6 +589,12 @@ fn emit_node(node: &SceneNode, indent: usize, out: &mut String) {
             emit_place_position(&p.position, out);
             if let Some(size) = &p.size {
                 out.push_str(&format!(" size={}", size));
+            } else if let Some(auto) = &p.auto_size {
+                match auto {
+                    AutoSize::FitWidth(w) => out.push_str(&format!(" size={}xauto", fmt(*w))),
+                    AutoSize::FitHeight(h) => out.push_str(&format!(" size=autox{}", fmt(*h))),
+                    AutoSize::Native => out.push_str(" size=auto"),
+                }
             }
             if let Some(rot) = &p.rotation {
                 out.push_str(&format!(" rotation={}", rot));

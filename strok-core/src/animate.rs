@@ -1416,6 +1416,17 @@ fn apply_node_prop(nodes: &mut [SceneNode], target: &str, prop: AnimProp, val: &
 
 fn scale_place_centered(p: &mut crate::scene::Place, sx: f64, sy: f64) {
     let Some(old) = p.size else {
+        if let Some(auto) = p.auto_size {
+            p.auto_size = Some(match auto {
+                crate::scene::AutoSize::FitWidth(w) => {
+                    crate::scene::AutoSize::FitWidth((w * sx).max(0.01))
+                }
+                crate::scene::AutoSize::FitHeight(h) => {
+                    crate::scene::AutoSize::FitHeight((h * sy).max(0.01))
+                }
+                crate::scene::AutoSize::Native => crate::scene::AutoSize::Native,
+            });
+        }
         return;
     };
     let new_w = (old.w * sx).max(0.01);

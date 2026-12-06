@@ -1,11 +1,12 @@
 //! Parsing for `place` declarations and their inline overrides.
 
 use super::{
-    eval_coord, eval_dimension, eval_rotation, eval_scalar_l, parse_blur, parse_content, parse_err,
-    parse_fill, parse_fill_rule, parse_fit, parse_kv_attrs, parse_media_crop, parse_media_from,
-    parse_media_loop, parse_media_speed, parse_opacity, parse_round_corners, parse_skew_value,
-    parse_src, parse_stroke, parse_stroke_dasharray, parse_stroke_linecap, parse_stroke_linejoin,
-    parse_stroke_miterlimit, parse_stroke_width, parse_text_anchor, validate_shape_ref, Line,
+    eval_coord, eval_place_size, eval_rotation, eval_scalar_l, parse_blur, parse_content,
+    parse_err, parse_fill, parse_fill_rule, parse_fit, parse_kv_attrs, parse_media_crop,
+    parse_media_from, parse_media_loop, parse_media_speed, parse_opacity, parse_round_corners,
+    parse_skew_value, parse_src, parse_stroke, parse_stroke_dasharray, parse_stroke_linecap,
+    parse_stroke_linejoin, parse_stroke_miterlimit, parse_stroke_width, parse_text_anchor,
+    validate_shape_ref, Line, ParsedPlaceSize,
 };
 use crate::diagnostics::suggest;
 use crate::error::{Result, StrokError};
@@ -140,14 +141,25 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
         conflict(&["at", "on", "align", "below", "above"], "center=")?;
     }
 
+    let parsed_size = attrs
+        .get("size")
+        .map(|v| eval_place_size(line, v, env))
+        .transpose()?;
+    let mut center_auto_align: Option<BboxAnchor> = None;
+
     let position = if let Some(((x1, y1), _)) = from_to {
         PlacePosition::At(x1, y1)
     } else if let Some((cx, cy)) = center {
-        let (w, h) = match (radius, attrs.get("size")) {
-            (Some((rx, ry)), _) => (2.0 * rx, 2.0 * ry),
-            (None, Some(v)) => {
-                let d = eval_dimension(line, v, env)?;
-                (d.w, d.h)
+        match (radius, &parsed_size) {
+            (Some((rx, ry)), _) => PlacePosition::At(cx - rx, cy - ry),
+            (None, Some(ParsedPlaceSize::Fixed(d))) => {
+                PlacePosition::At(cx - d.w / 2.0, cy - d.h / 2.0)
+            }
+            (None, Some(ParsedPlaceSize::Auto(_))) => {
+                // Height or width is resolved from intrinsic aspect ratio at render
+                // time; lower `center=` to `at=cx,cy align=center`.
+                center_auto_align = Some(BboxAnchor::Center);
+                PlacePosition::At(cx, cy)
             }
             (None, None) => {
                 return Err(parse_err(
@@ -155,8 +167,7 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
                     "center= needs size= or radius= to determine the extent",
                 ))
             }
-        };
-        PlacePosition::At(cx - w / 2.0, cy - h / 2.0)
+        }
     } else if let Some(on_val) = attrs.get("on") {
         let path = PointRef::parse(on_val)?;
         let t_val = attrs
@@ -206,21 +217,28 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
         PlacePosition::At(0.0, 0.0)
     };
 
-    let size = if let Some(((x1, y1), (x2, y2))) = from_to {
-        Some(Dimension {
-            w: x2 - x1,
-            h: y2 - y1,
-        })
+    let (size, auto_size) = if let Some(((x1, y1), (x2, y2))) = from_to {
+        (
+            Some(Dimension {
+                w: x2 - x1,
+                h: y2 - y1,
+            }),
+            None,
+        )
     } else if let Some((rx, ry)) = radius {
-        Some(Dimension {
-            w: 2.0 * rx,
-            h: 2.0 * ry,
-        })
+        (
+            Some(Dimension {
+                w: 2.0 * rx,
+                h: 2.0 * ry,
+            }),
+            None,
+        )
     } else {
-        attrs
-            .get("size")
-            .map(|v| eval_dimension(line, v, env))
-            .transpose()?
+        match parsed_size {
+            Some(ParsedPlaceSize::Fixed(d)) => (Some(d), None),
+            Some(ParsedPlaceSize::Auto(a)) => (None, Some(a)),
+            None => (None, None),
+        }
     };
     let rotation = attrs
         .get("rotation")
@@ -264,9 +282,6 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
             "loop" => overrides.push(parse_media_loop(body_line)?),
             "crop" => overrides.push(parse_media_crop(body_line, env)?),
             _ => {
-                if let Some(d) = super::slash_comment_diag(body_line) {
-                    return Err(StrokError::ParseDiagnostics(vec![d]));
-                }
                 let mut d = body_line.diag(
                     0,
                     format!(
@@ -317,7 +332,7 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
             )
         })?)
     } else {
-        None
+        center_auto_align
     };
 
     // Only parse offset as (dx,dy) for non-On positions.
@@ -337,6 +352,7 @@ pub(super) fn parse_place_line(line: &Line, body: &[Line], env: &Env) -> Result<
         shape_ref,
         position,
         size,
+        auto_size,
         rotation,
         flip,
         skew,

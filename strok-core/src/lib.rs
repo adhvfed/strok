@@ -26,6 +26,7 @@ pub mod import_svg;
 pub mod json;
 pub mod manifest;
 pub mod measure;
+pub mod media_probe;
 pub mod node;
 pub mod ops;
 pub mod parse;
