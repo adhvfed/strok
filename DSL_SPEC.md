@@ -930,3 +930,56 @@ the whole parse — the parser skips it, records a diagnostic, and keeps going,
 returning a best-effort scene plus every diagnostic. The DSL itself is unchanged
 and remains **additive / backwards-compatible**; diagnostics only improve the
 *reporting* of invalid input.
+
+
+---
+
+## Motion & Video (Strøk Motion)
+
+Every animated `.strok` file stays a valid static document at `t = 0`. Two
+composable layers drive motion:
+
+### 1. Procedural time expressions
+
+Any numeric expression (`at=`, `size=`, `rotation=`, `offset=`, `opacity`,
+`blur`, `stroke-width`, `let`, `repeat`) can reference built-in time variables:
+
+- `$t` — elapsed seconds (`0.0` in static renders)
+- `$p` — normalized progress `0..1` across the animation duration
+- `$frame` — zero-based frame index
+- `$fps` — frames per second (default `30`)
+- `$duration` — total duration in seconds
+
+And built-in math / easing functions: `sin`, `cos`, `tan`, `abs`, `sqrt`,
+`floor`, `ceil`, `round`, `min`, `max`, `pow`, `exp`, `fract`, `mod`, `lerp`,
+`mix`, `clamp`, `smoothstep`, `wave` (`0..1` smooth oscillation), `pingpong`,
+`ease_in`, `ease_out`, `ease_in_out`, `ease_in_quad`, `ease_out_quad`,
+`ease_in_out_quad`, `ease_in_cubic`, `ease_out_cubic`, `ease_in_out_cubic`,
+`ease_in_sine`, `ease_out_sine`, `ease_in_out_sine`, `ease_out_back`,
+`ease_in_out_back`, `ease_out_bounce`, `ease_out_elastic`, `spring`, plus
+constants `pi` and `tau`.
+
+### 2. Declarative `timeline` blocks
+
+```strok
+timeline duration=6s fps=30
+  0s..6s scheme base -> dawn ease=in-out-sine
+  0s..3s token glow #ffd670 -> #ffffff ease=out
+  0s..6s moon at 160,120 -> 260,60 ease=in-out
+  1s..5s telescope rotation -28deg -> -12deg ease=in-out-cubic
+  0s..2s title opacity 0 -> 1 ease=out-back
+```
+
+Track kinds:
+- `<start>..<end> scheme <from> -> <to> [ease=<curve>]` — morphs every palette
+  `$token` (including gradient stops!) in perceptually uniform **Oklab** color
+  space (`base` or `default` selects the base palette).
+- `<start>..<end> token <name> <#hex1> -> <#hex2> [ease=<curve>]` — morphs a
+  single palette token in Oklab.
+- `<start>..<end> <target> <prop> <from> -> <to> [ease=<curve>]` — animates a
+  named `place`, `group`, or `frame`. Supported properties: `at`, `offset`,
+  `size`, `scale`, `rotation`, `opacity`, `blur`, `fill`, `stroke`.
+
+Easing curves: `linear`, `in`, `out`, `in-out`, `in-quad`, `out-quad`,
+`in-out-quad`, `in-cubic`, `out-cubic`, `in-out-cubic`, `in-sine`, `out-sine`,
+`in-out-sine`, `out-back`, `in-out-back`, `out-bounce`, `out-elastic`, `spring`.

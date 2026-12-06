@@ -1,44 +1,60 @@
-//! Arithmetic scalar expressions (C13).
+//! Arithmetic scalar expressions (C13 + Strøk Motion).
 //!
-//! A tiny recursive-descent evaluator for **space-free** scalar expressions that
+//! A recursive-descent evaluator for **space-free** scalar expressions that
 //! may appear anywhere a plain number is accepted on a scene-node or shape-op
 //! line: coordinates, dimensions, `rotation=`, `gap=`, `round-corners`,
-//! `addpoint … at=`.
+//! `opacity`, `blur`, `stroke-width`, `addpoint … at=`.
 //!
 //! Grammar (standard precedence, left-associative):
 //!
 //! ```text
 //! expr   := term (('+' | '-') term)*
 //! term   := factor (('*' | '/' | '%') factor)*
-//! factor := '-' factor | '(' expr ')' | number | '$' name
+//! factor := '-' factor | '+' factor | '(' expr ')' | number | '$' name
+//!         | ident '(' expr (',' expr)* ')' | 'pi' | 'tau'
 //! ```
 //!
-//! Expressions are **space-free** because the line tokenizer splits on spaces —
-//! so `40+$i*60` arrives as a single token. `$name` resolves from an [`Env`]
-//! (built from `let` bindings and `repeat` loop variables). An undefined name is
-//! an error that lists / suggests the known names; division (or modulo) by zero
-//! is an error.
-//!
-//! Expressions are evaluated **eagerly at parse time** — the [`crate::scene`]
-//! stores plain `f64` numbers, never the expression source (except a `let`,
-//! which keeps its source verbatim for round-trip).
+//! Built-in time variables (`$t`, `$p`, `$frame`, `$fps`, `$duration`) resolve
+//! from the active [`TimeContext`] (defaulting to `t = 0` for static parses)
+//! without shadowing user `let` or `repeat` variables.
 
+use crate::animate::{Easing, TimeContext};
 use crate::diagnostics::suggest;
 use crate::error::{Result, StrokError};
 use std::collections::HashMap;
 
-/// The evaluation environment: `$name → f64`. Holds `let` bindings and the
-/// active `repeat` loop variables.
+/// The evaluation environment: `$name → f64`. Holds user `let` bindings,
+/// active `repeat` loop variables, and the frame's [`TimeContext`] builtins.
 #[derive(Debug, Clone, Default)]
 pub struct Env {
     vars: HashMap<String, f64>,
+    time: TimeContext,
 }
 
 impl Env {
     pub fn new() -> Self {
         Env {
             vars: HashMap::new(),
+            time: TimeContext::default(),
         }
+    }
+
+    /// Create an environment seeded with a [`TimeContext`] for animated frame evaluation.
+    pub fn with_time(time: TimeContext) -> Self {
+        Env {
+            vars: HashMap::new(),
+            time,
+        }
+    }
+
+    /// Update the active [`TimeContext`] (e.g., after discovering `timeline` duration/fps).
+    pub fn set_time(&mut self, time: TimeContext) {
+        self.time = time;
+    }
+
+    /// Current [`TimeContext`].
+    pub fn time(&self) -> TimeContext {
+        self.time
     }
 
     /// Bind (or rebind) `name` to `value`.
@@ -46,24 +62,37 @@ impl Env {
         self.vars.insert(name.into(), value);
     }
 
-    /// Look up a bound name.
+    /// Look up `name`, preferring explicit user bindings and falling back to
+    /// built-in time variables (`t`, `p`, `frame`, `fps`, `duration`).
     pub fn get(&self, name: &str) -> Option<f64> {
-        self.vars.get(name).copied()
+        if let Some(&v) = self.vars.get(name) {
+            return Some(v);
+        }
+        match name {
+            "t" => Some(self.time.t),
+            "p" => Some(self.time.progress()),
+            "frame" => Some(self.time.frame as f64),
+            "fps" => Some(self.time.fps),
+            "duration" => Some(self.time.duration),
+            _ => None,
+        }
     }
 
-    /// True if `name` is already bound (used to detect `repeat` var shadowing).
+    /// Whether `name` is explicitly bound by a user `let` or enclosing `repeat`.
+    /// Intentionally ignores built-in time variables so existing files with
+    /// `repeat t 4` or `let p 10` never collide.
     pub fn contains(&self, name: &str) -> bool {
         self.vars.contains_key(name)
     }
 
-    /// A child env with one extra binding (used per `repeat` iteration).
-    pub fn child(&self, name: impl Into<String>, value: f64) -> Env {
+    /// Return a cloned child environment with `name` bound to `value` (preserving `time`).
+    pub fn child(&self, name: impl Into<String>, value: f64) -> Self {
         let mut c = self.clone();
         c.set(name, value);
         c
     }
 
-    /// The known names, sorted (for stable "did you mean" / listing output).
+    /// The known user-defined names, sorted (for stable "did you mean" output).
     pub fn names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.vars.keys().cloned().collect();
         v.sort();
@@ -100,8 +129,49 @@ pub fn eval_scalar(s: &str, env: &Env) -> Result<f64> {
             trimmed
         )));
     }
+    if !v.is_finite() {
+        return Err(StrokError::ParseError(format!(
+            "expression '{}' evaluated to a non-finite value",
+            trimmed
+        )));
+    }
     Ok(v)
 }
+
+const KNOWN_FUNCS: &[&str] = &[
+    "sin",
+    "cos",
+    "tan",
+    "sind",
+    "cosd",
+    "abs",
+    "sqrt",
+    "floor",
+    "ceil",
+    "round",
+    "fract",
+    "min",
+    "max",
+    "pow",
+    "clamp",
+    "lerp",
+    "mix",
+    "smoothstep",
+    "step",
+    "pingpong",
+    "wave",
+    "ease",
+    "ease_in",
+    "ease_out",
+    "ease_in_out",
+    "ease_in_quad",
+    "ease_out_quad",
+    "ease_in_out_quad",
+    "ease_out_back",
+    "ease_out_bounce",
+    "ease_out_elastic",
+    "spring",
+];
 
 struct ExprParser<'a> {
     chars: Vec<char>,
@@ -200,6 +270,7 @@ impl ExprParser<'_> {
             }
             Some('$') => self.name_ref(),
             Some(c) if c.is_ascii_digit() || c == '.' => self.number(),
+            Some(c) if c.is_ascii_alphabetic() => self.ident_or_call(),
             Some(c) => Err(StrokError::ParseError(format!(
                 "unexpected character '{}' in expression",
                 c
@@ -218,6 +289,65 @@ impl ExprParser<'_> {
         let s: String = self.chars[start..self.pos].iter().collect();
         s.parse::<f64>()
             .map_err(|_| StrokError::ParseError(format!("invalid number '{}' in expression", s)))
+    }
+
+    fn ident_or_call(&mut self) -> Result<f64> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+            self.pos += 1;
+        }
+        let ident: String = self.chars[start..self.pos].iter().collect();
+        self.skip_ws();
+        if self.peek() == Some('(') {
+            self.pos += 1; // consume '('
+            let mut args = Vec::new();
+            self.skip_ws();
+            if self.peek() != Some(')') {
+                loop {
+                    args.push(self.expr()?);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(',') => {
+                            self.pos += 1;
+                        }
+                        Some(')') => break,
+                        _ => {
+                            return Err(StrokError::ParseError(format!(
+                                "expected ',' or ')' in call to '{}()'",
+                                ident
+                            )));
+                        }
+                    }
+                }
+            }
+            if self.peek() != Some(')') {
+                return Err(StrokError::ParseError(format!(
+                    "unclosed call to '{}()'",
+                    ident
+                )));
+            }
+            self.pos += 1; // consume ')'
+            return eval_func(&ident, &args);
+        }
+
+        match ident.as_str() {
+            "pi" | "PI" => Ok(std::f64::consts::PI),
+            "tau" | "TAU" => Ok(std::f64::consts::TAU),
+            _ => {
+                // Preserve clean error if someone writes a bare variable without `$`.
+                if self.env.get(&ident).is_some() {
+                    Err(StrokError::ParseError(format!(
+                        "unexpected identifier '{}' in expression (prefix variables with '${}')",
+                        ident, ident
+                    )))
+                } else {
+                    Err(StrokError::ParseError(format!(
+                        "unexpected character '{}' in expression",
+                        ident.chars().next().unwrap_or('?')
+                    )))
+                }
+            }
+        }
     }
 
     fn name_ref(&mut self) -> Result<f64> {
@@ -248,6 +378,173 @@ impl ExprParser<'_> {
                 }
                 Err(StrokError::ParseError(msg))
             }
+        }
+    }
+}
+
+fn eval_func(name: &str, args: &[f64]) -> Result<f64> {
+    let arity = |expected: usize| -> Result<()> {
+        if args.len() != expected {
+            Err(StrokError::ParseError(format!(
+                "{}() expects {} argument(s), got {}",
+                name,
+                expected,
+                args.len()
+            )))
+        } else {
+            Ok(())
+        }
+    };
+
+    match name {
+        "sin" => {
+            arity(1)?;
+            Ok(args[0].sin())
+        }
+        "cos" => {
+            arity(1)?;
+            Ok(args[0].cos())
+        }
+        "tan" => {
+            arity(1)?;
+            Ok(args[0].tan())
+        }
+        "sind" => {
+            arity(1)?;
+            Ok(args[0].to_radians().sin())
+        }
+        "cosd" => {
+            arity(1)?;
+            Ok(args[0].to_radians().cos())
+        }
+        "abs" => {
+            arity(1)?;
+            Ok(args[0].abs())
+        }
+        "sqrt" => {
+            arity(1)?;
+            if args[0] < 0.0 {
+                return Err(StrokError::ParseError(
+                    "sqrt() of negative number".to_string(),
+                ));
+            }
+            Ok(args[0].sqrt())
+        }
+        "floor" => {
+            arity(1)?;
+            Ok(args[0].floor())
+        }
+        "ceil" => {
+            arity(1)?;
+            Ok(args[0].ceil())
+        }
+        "round" => {
+            arity(1)?;
+            Ok(args[0].round())
+        }
+        "fract" => {
+            arity(1)?;
+            Ok(args[0].rem_euclid(1.0))
+        }
+        "min" => {
+            arity(2)?;
+            Ok(args[0].min(args[1]))
+        }
+        "max" => {
+            arity(2)?;
+            Ok(args[0].max(args[1]))
+        }
+        "pow" => {
+            arity(2)?;
+            Ok(args[0].powf(args[1]))
+        }
+        "clamp" => {
+            arity(3)?;
+            let (lo, hi) = if args[1] <= args[2] {
+                (args[1], args[2])
+            } else {
+                (args[2], args[1])
+            };
+            Ok(args[0].clamp(lo, hi))
+        }
+        "lerp" | "mix" => {
+            arity(3)?;
+            Ok(args[0] + (args[1] - args[0]) * args[2])
+        }
+        "smoothstep" => {
+            arity(3)?;
+            let (e0, e1, x) = (args[0], args[1], args[2]);
+            let t = if (e1 - e0).abs() < 1e-12 {
+                if x >= e1 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                ((x - e0) / (e1 - e0)).clamp(0.0, 1.0)
+            };
+            Ok(t * t * (3.0 - 2.0 * t))
+        }
+        "step" => {
+            arity(2)?;
+            Ok(if args[1] >= args[0] { 1.0 } else { 0.0 })
+        }
+        "pingpong" => {
+            arity(1)?;
+            let f = args[0].rem_euclid(1.0);
+            Ok(1.0 - (2.0 * f - 1.0).abs())
+        }
+        "wave" => {
+            arity(1)?;
+            // Smooth seamless loop: 0 at 0, 1 at 0.5, 0 at 1.0.
+            Ok(0.5 - 0.5 * (args[0] * std::f64::consts::TAU).cos())
+        }
+        "ease" | "ease_in_out" => {
+            arity(1)?;
+            Ok(Easing::InOut.eval(args[0]))
+        }
+        "ease_in" => {
+            arity(1)?;
+            Ok(Easing::In.eval(args[0]))
+        }
+        "ease_out" => {
+            arity(1)?;
+            Ok(Easing::Out.eval(args[0]))
+        }
+        "ease_in_quad" => {
+            arity(1)?;
+            Ok(Easing::InQuad.eval(args[0]))
+        }
+        "ease_out_quad" => {
+            arity(1)?;
+            Ok(Easing::OutQuad.eval(args[0]))
+        }
+        "ease_in_out_quad" => {
+            arity(1)?;
+            Ok(Easing::InOutQuad.eval(args[0]))
+        }
+        "ease_out_back" => {
+            arity(1)?;
+            Ok(Easing::OutBack.eval(args[0]))
+        }
+        "ease_out_bounce" => {
+            arity(1)?;
+            Ok(Easing::OutBounce.eval(args[0]))
+        }
+        "ease_out_elastic" => {
+            arity(1)?;
+            Ok(Easing::OutElastic.eval(args[0]))
+        }
+        "spring" => {
+            arity(1)?;
+            Ok(Easing::Spring.eval(args[0]))
+        }
+        _ => {
+            let mut msg = format!("unknown function '{}()' in expression", name);
+            if let Some(s) = suggest(name, KNOWN_FUNCS) {
+                msg.push_str(&format!(" (did you mean `{}()`?)", s));
+            }
+            Err(StrokError::ParseError(msg))
         }
     }
 }
@@ -292,6 +589,38 @@ mod tests {
         assert_eq!(eval_scalar("$col", &env).unwrap(), 310.0);
         assert_eq!(eval_scalar("$col+$i*60", &env).unwrap(), 430.0);
         assert_eq!(eval_scalar("40+$i*60", &env).unwrap(), 160.0);
+    }
+
+    #[test]
+    fn time_builtins_and_user_override() {
+        let env = Env::with_time(TimeContext::at_seconds(1.5, 6.0, 30.0));
+        assert_eq!(eval_scalar("$t", &env).unwrap(), 1.5);
+        assert_eq!(eval_scalar("$p", &env).unwrap(), 0.25);
+        assert_eq!(eval_scalar("$fps", &env).unwrap(), 30.0);
+        assert_eq!(eval_scalar("$duration", &env).unwrap(), 6.0);
+        assert_eq!(eval_scalar("$frame", &env).unwrap(), 45.0);
+        // Built-ins do not trigger repeat-shadowing via `contains`.
+        assert!(!env.contains("t"));
+        assert!(!env.contains("p"));
+        // Explicit user variable takes precedence over built-in.
+        let child = env.child("t", 99.0);
+        assert_eq!(eval_scalar("$t", &child).unwrap(), 99.0);
+    }
+
+    #[test]
+    fn math_and_easing_functions() {
+        assert!((ev("sin(pi/2)") - 1.0).abs() < 1e-9);
+        assert!((ev("cos(tau)") - 1.0).abs() < 1e-9);
+        assert_eq!(ev("lerp(10,50,0.5)"), 30.0);
+        assert_eq!(ev("clamp(120,0,100)"), 100.0);
+        assert_eq!(ev("min(8,3)+max(2,7)"), 10.0);
+        assert!((ev("wave(0)") - 0.0).abs() < 1e-9);
+        assert!((ev("wave(0.5)") - 1.0).abs() < 1e-9);
+        assert!((ev("wave(1)") - 0.0).abs() < 1e-9);
+        assert!((ev("pingpong(0.5)") - 1.0).abs() < 1e-9);
+        assert!((ev("ease_in_out(0.5)") - 0.5).abs() < 1e-9);
+        assert!((ev("smoothstep(0,1,0.5)") - 0.5).abs() < 1e-9);
+        assert!((ev("spring(1)") - 1.0).abs() < 1e-9);
     }
 
     #[test]

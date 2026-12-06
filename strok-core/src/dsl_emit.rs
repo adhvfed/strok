@@ -66,6 +66,57 @@ pub fn emit_scene(scene: &Scene) -> String {
         }
     }
 
+    // Emit timeline block if present.
+    if let Some(tl) = &scene.timeline {
+        out.push_str(&format!(
+            "\ntimeline duration={} fps={}\n",
+            crate::animate::format_time_secs(tl.duration),
+            fmt_num(tl.fps),
+        ));
+        for track in &tl.tracks {
+            let span = format!(
+                "{}..{}",
+                crate::animate::format_time_secs(track.start),
+                crate::animate::format_time_secs(track.end),
+            );
+            let ease_suffix = if track.easing == crate::animate::Easing::Linear {
+                String::new()
+            } else {
+                format!(" ease={}", track.easing)
+            };
+            match &track.kind {
+                crate::animate::TrackKind::Scheme { from, to } => {
+                    out.push_str(&format!(
+                        "  {} scheme {} -> {}{}\n",
+                        span, from, to, ease_suffix
+                    ));
+                }
+                crate::animate::TrackKind::TokenColor { token, from, to } => {
+                    out.push_str(&format!(
+                        "  {} token {} {} -> {}{}\n",
+                        span, token, from, to, ease_suffix
+                    ));
+                }
+                crate::animate::TrackKind::NodeProp {
+                    target,
+                    prop,
+                    from,
+                    to,
+                } => {
+                    out.push_str(&format!(
+                        "  {} {} {} {} -> {}{}\n",
+                        span,
+                        target,
+                        prop,
+                        from.format_for(*prop),
+                        to.format_for(*prop),
+                        ease_suffix
+                    ));
+                }
+            }
+        }
+    }
+
     // Emit defaults block
     if !scene.defaults.is_empty() {
         out.push_str("\ndefaults\n");

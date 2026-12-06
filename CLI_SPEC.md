@@ -1281,3 +1281,29 @@ feeds the future GUI/MCP "show every problem at once" loop.)
 - `render`, `annotate`, `export`: writes file (or stdout if no `--out`)
 - `set`, `remove`, `move`, `rotate`, etc.: silent on success (exit code 0)
 - All commands: `--json` flag for machine-readable output where applicable
+
+
+---
+
+## Motion & Video (`animate` and `--at`)
+
+```bash
+# Review an entire animation in one timestamped contact-sheet PNG (agent-native loop)
+strok -f scene.strok animate --filmstrip 8 --out strip.png
+
+# Inspect or render a single moment in time
+strok -f scene.strok render --at 2.5s --out mid.png
+strok -f scene.strok inspect --svg --at 2.5s
+
+# Encode video (parallel multi-core rasterization piped directly to ffmpeg)
+strok -f scene.strok animate --out video.mp4               # H.264 yuv420p +faststart
+strok -f scene.strok animate --out loop.gif --fps 24       # 2-pass palettegen GIF
+strok -f scene.strok animate --out clip.webm --crf 24      # VP9 with alpha (yuva420p)
+
+# Export raw PNG frame sequence (no ffmpeg required)
+strok -f scene.strok animate --frames-dir ./frames
+```
+
+MCP exposes the same loop directly: `render` accepts optional `at` (e.g.
+`"2.5s"`), `filmstrip` returns an inline timestamped contact-sheet PNG, and
+`animate` renders `.mp4`/`.webm`/`.gif`/`.mov` to `out` and returns metadata.

@@ -10,6 +10,7 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+pub mod animate;
 pub mod attrs;
 pub mod audit;
 pub mod bool_ops;

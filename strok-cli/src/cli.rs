@@ -566,6 +566,9 @@ Examples:
         /// Resolve palette tokens with this colorscheme (only affects --svg)
         #[arg(long)]
         scheme: Option<String>,
+        /// Evaluate an animated document at this timestamp (e.g. 2.5s, 500ms)
+        #[arg(long)]
+        at: Option<String>,
     },
 
     /// Render document to PNG
@@ -627,6 +630,68 @@ document aspect ratio. Supply both to stretch intentionally.")]
         /// Colorscheme to resolve tokens with. Omit to render base + every scheme (suffixed).
         #[arg(long)]
         scheme: Option<String>,
+        /// Evaluate an animated document at this timestamp (e.g. 2.5s, 500ms)
+        #[arg(long)]
+        at: Option<String>,
+    },
+
+    /// Render an animated .strok document to video (.mp4/.webm/.gif), filmstrip PNG, or PNG sequence
+    #[command(
+        long_about = "Render an animated .strok document into a video, a timestamped review filmstrip,
+or a directory of numbered PNG frames.
+
+Animation timing comes from the document's `timeline duration=... fps=...` block
+and can be overridden with --duration and --fps. Procedural `$t`, `$p`, `$frame`,
+`$fps`, and `$duration` expressions are evaluated per frame alongside timeline
+tracks and Oklab colorscheme morphing.
+
+Examples:
+  strok -f scene.strok animate --filmstrip 8 --out strip.png
+  strok -f scene.strok animate --out video.mp4
+  strok -f scene.strok animate --out loop.gif --fps 24 --width 640
+  strok -f scene.strok animate --out clip.webm --crf 24
+  strok -f scene.strok animate --frames-dir ./frames"
+    )]
+    Animate {
+        /// Output video path (.mp4, .mov, .webm, .gif) or filmstrip PNG (stdout if omitted with --filmstrip)
+        #[arg(long)]
+        out: Option<String>,
+        /// Override animation duration (e.g. 6s, 500ms); defaults to `timeline duration=`
+        #[arg(long)]
+        duration: Option<String>,
+        /// Override frames per second (defaults to `timeline fps=` or 30)
+        #[arg(long)]
+        fps: Option<f64>,
+        /// Output width in pixels (aspect ratio preserved if --height omitted)
+        #[arg(long)]
+        width: Option<u32>,
+        /// Output height in pixels (aspect ratio preserved if --width omitted)
+        #[arg(long)]
+        height: Option<u32>,
+        /// Background color (e.g. #0d1117)
+        #[arg(long)]
+        bg: Option<String>,
+        /// Concrete color to substitute for `currentColor`
+        #[arg(long)]
+        color: Option<String>,
+        /// Override colorscheme (disables timeline scheme morph tracks when set)
+        #[arg(long)]
+        scheme: Option<String>,
+        /// Video quality factor (CRF; lower = higher quality; default 18 for mp4, 28 for webm)
+        #[arg(long)]
+        crf: Option<u8>,
+        /// Render an N-frame timestamped contact-sheet PNG instead of video (ideal for agent review)
+        #[arg(long, value_name = "FRAMES")]
+        filmstrip: Option<usize>,
+        /// Grid column count for --filmstrip (default: min(frames, 4))
+        #[arg(long)]
+        columns: Option<u32>,
+        /// Write individual numbered PNG frames (frame_0000.png, ...) into this directory
+        #[arg(long, value_name = "DIR")]
+        frames_dir: Option<String>,
+        /// Parallel render worker threads (default: available CPU cores)
+        #[arg(long)]
+        workers: Option<usize>,
     },
 
     /// Batch-render every .strok in a directory (for icon sets)

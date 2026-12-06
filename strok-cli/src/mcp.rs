@@ -180,6 +180,13 @@ fn int_prop(desc: &str) -> Json {
     ])
 }
 
+fn num_prop(desc: &str) -> Json {
+    Json::obj([
+        ("type", Json::str("number")),
+        ("description", Json::str(desc)),
+    ])
+}
+
 fn schema(props: Vec<(&'static str, Json)>, required: &[&str]) -> Json {
     Json::obj([
         ("type", Json::str("object")),
@@ -314,8 +321,56 @@ pub fn tool_catalog() -> Vec<Json> {
                         "scheme",
                         str_prop("Colorscheme to resolve $tokens with (base palette if omitted, or 'default'/'base')."),
                     ),
+                    (
+                        "at",
+                        str_prop("Optional timestamp (e.g. '2.5s', '500ms') to evaluate an animated document at."),
+                    ),
                 ],
                 &[],
+            ),
+        ),
+        tool(
+            "filmstrip",
+            "Render N evenly-spaced timestamped frames of an animated .strok document into \
+             one inline contact-sheet PNG so you can visually review pacing, easing, and \
+             color transitions in a single glance.",
+            schema(
+                vec![
+                    file_prop(),
+                    source_prop(),
+                    ("frames", int_prop("Number of frames to sample across the duration (default 8).")),
+                    ("columns", int_prop("Grid columns (default min(frames, 4)).")),
+                    ("width", int_prop("Per-tile width in pixels (default capped at 420).")),
+                    ("height", int_prop("Per-tile height in pixels.")),
+                    ("duration", str_prop("Override duration (e.g. '6s', '500ms'); defaults to timeline duration.")),
+                    ("fps", num_prop("Override fps (defaults to timeline fps or 30).")),
+                    ("bg", str_prop("Background color (e.g. #0d1117).")),
+                    ("color", str_prop("Concrete color substituted for currentColor.")),
+                    ("scheme", str_prop("Override colorscheme (disables timeline scheme morph tracks when set).")),
+                ],
+                &[],
+            ),
+        ),
+        tool(
+            "animate",
+            "Render an animated .strok document to a video file (.mp4, .mov, .webm, or .gif) \
+             using parallel frame rasterization and ffmpeg. Returns JSON metadata about the \
+             rendered video.",
+            schema(
+                vec![
+                    file_prop(),
+                    source_prop(),
+                    ("out", str_prop("Output video path (.mp4, .mov, .webm, or .gif).")),
+                    ("duration", str_prop("Override duration (e.g. '6s'); defaults to timeline duration.")),
+                    ("fps", num_prop("Override fps (defaults to timeline fps or 30).")),
+                    ("width", int_prop("Output width in pixels.")),
+                    ("height", int_prop("Output height in pixels.")),
+                    ("bg", str_prop("Background color (e.g. #0d1117).")),
+                    ("color", str_prop("Concrete color substituted for currentColor.")),
+                    ("scheme", str_prop("Override colorscheme (disables timeline scheme morph tracks when set).")),
+                    ("crf", int_prop("Video quality factor (lower = higher quality; default 18 for mp4, 28 for webm).")),
+                ],
+                &["out"],
             ),
         ),
         tool(
@@ -515,9 +570,67 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Vec<Json>, String> {
             }
         }
         "render" => {
-            let scene = scene_for(&doc_input(args)?)?;
-            let png = render_scene(args, &scene)?;
+            let input = doc_input(args)?;
+            let png = if let Some(at_str) = arg_str(args, "at") {
+                let t = strok_core::animate::parse_time_secs(&at_str)
+                    .map_err(|e| format!("invalid 'at' timestamp '{}': {e}", at_str))?;
+                let (source, file_path) = load_source_input(&input)?;
+                let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                let scene = strok_core::animate::evaluate_source_at(
+                    &source,
+                    file_path.as_deref(),
+                    tc,
+                    arg_str(args, "scheme").as_deref(),
+                )
+                .map_err(|e| strok_error_text(&e))?;
+                render_evaluated_scene(args, &scene)?
+            } else {
+                let scene = scene_for(&input)?;
+                render_scene(args, &scene)?
+            };
             Ok(vec![image_content(&png)])
+        }
+        "filmstrip" => {
+            let input = doc_input(args)?;
+            let (source, file_path) = load_source_input(&input)?;
+            let anim_opts = animate_options_from_args(args)?;
+            let frames = arg_int(args, "frames").unwrap_or(8) as usize;
+            let columns = arg_int(args, "columns");
+            let (png, _dur, _w, _h) = crate::animate::render_filmstrip_png(
+                &source,
+                file_path.as_deref(),
+                &anim_opts,
+                frames,
+                columns,
+            )
+            .map_err(|e| format!("{:#}", e))?;
+            Ok(vec![image_content(&png)])
+        }
+        "animate" => {
+            let input = doc_input(args)?;
+            let (source, file_path) = load_source_input(&input)?;
+            let out = require_str(args, "out")?;
+            let anim_opts = animate_options_from_args(args)?;
+            let report = crate::animate::render_video(
+                &source,
+                file_path.as_deref(),
+                &anim_opts,
+                Path::new(&out),
+            )
+            .map_err(|e| format!("{:#}", e))?;
+            let json = Json::obj([
+                ("out", Json::str(report.out_path.to_string_lossy())),
+                ("width", Json::Num(report.width as f64)),
+                ("height", Json::Num(report.height as f64)),
+                ("frames", Json::Num(report.frames as f64)),
+                ("fps", Json::Num(report.fps)),
+                ("duration", Json::Num(report.duration)),
+                (
+                    "elapsed_secs",
+                    Json::Num((report.elapsed_secs * 100.0).round() / 100.0),
+                ),
+            ]);
+            Ok(vec![text_content(&json.to_string_pretty())])
         }
         "inspect" => {
             let scene = scene_for(&doc_input(args)?)?;
@@ -661,13 +774,48 @@ fn exec_lines(source: &str, lines: &str, path: Option<&Path>) -> Result<String, 
     Ok(updated)
 }
 
+fn load_source_input(input: &DocInput) -> Result<(String, Option<PathBuf>), String> {
+    match input {
+        DocInput::Source(source) => Ok((source.clone(), None)),
+        DocInput::File(path) => {
+            let source = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
+            Ok((source, Some(path.clone())))
+        }
+    }
+}
+
+fn animate_options_from_args(args: &Json) -> Result<crate::animate::AnimateOptions, String> {
+    let duration = arg_str(args, "duration")
+        .map(|d| {
+            strok_core::animate::parse_time_secs(&d)
+                .map_err(|e| format!("invalid duration '{}': {e}", d))
+        })
+        .transpose()?;
+    Ok(crate::animate::AnimateOptions {
+        duration,
+        fps: arg_f64(args, "fps"),
+        width: arg_int(args, "width"),
+        height: arg_int(args, "height"),
+        background: arg_str(args, "bg"),
+        color: arg_str(args, "color"),
+        scheme: arg_str(args, "scheme"),
+        crf: arg_int(args, "crf").map(|c| c.min(63) as u8),
+        workers: None,
+    })
+}
+
 fn render_scene(args: &Json, scene: &Scene) -> Result<Vec<u8>, String> {
     // Resolve $tokens against the requested scheme (base palette when omitted),
     // exactly like the CLI render path.
     let scene = strok_core::resolve::apply_scheme(scene, arg_str(args, "scheme").as_deref())
         .map_err(|e| e.to_string())?;
+    render_evaluated_scene(args, &scene)
+}
+
+fn render_evaluated_scene(args: &Json, scene: &Scene) -> Result<Vec<u8>, String> {
     let (dw, dh) = (scene.document_size.w, scene.document_size.h);
-    let mut svg = strok_core::resolve::resolve_scene(&scene);
+    let mut svg = strok_core::resolve::resolve_scene(scene);
     if let Some(spec) = arg_str(args, "outline") {
         let spec = spec.trim();
         let ids = if spec == "*" {
@@ -871,6 +1019,13 @@ fn arg_str(args: &Json, key: &str) -> Option<String> {
 fn arg_int(args: &Json, key: &str) -> Option<u32> {
     match field(args, key) {
         Some(Json::Num(n)) => Some(*n as u32),
+        _ => None,
+    }
+}
+
+fn arg_f64(args: &Json, key: &str) -> Option<f64> {
+    match field(args, key) {
+        Some(Json::Num(n)) => Some(*n),
         _ => None,
     }
 }
@@ -1245,6 +1400,36 @@ mod tests {
         let v = parse_json(r#"{"a":[1,2,{"b":"x"}],"c":true,"d":null}"#).unwrap();
         assert_eq!(field_str(&v, "c"), None); // c is bool, not str
         assert_eq!(field(&v, "c"), Some(&Json::Bool(true)));
+    }
+
+    #[test]
+    fn render_at_and_filmstrip_evaluate_motion() {
+        let motion_doc = "documentsize 40x40\npalette\n  bg #000000\nscheme light\n  bg #ffffff\nshape r template=rectangle\n  fill $bg\nplace card shape=r at=0,0 size=40x40\ntimeline duration=2s fps=10\n  0s..2s scheme base -> light\n";
+        let req0 = format!(
+            r#"{{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{{"name":"render","arguments":{{"source":"{}","at":"0s","width":20}}}}}}"#,
+            motion_doc.replace('\n', "\\n")
+        );
+        let req1 = format!(
+            r#"{{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{{"name":"render","arguments":{{"source":"{}","at":"2s","width":20}}}}}}"#,
+            motion_doc.replace('\n', "\\n")
+        );
+        let req_strip = format!(
+            r#"{{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{{"name":"filmstrip","arguments":{{"source":"{}","frames":4,"columns":2,"width":20}}}}}}"#,
+            motion_doc.replace('\n', "\\n")
+        );
+        let r0 = call(&req0).unwrap();
+        let r1 = call(&req1).unwrap();
+        let r_strip = call(&req_strip).unwrap();
+        assert!(!is_error(&r0), "{r0:?}");
+        assert!(!is_error(&r1), "{r1:?}");
+        assert!(!is_error(&r_strip), "{r_strip:?}");
+        let s0 = r0.to_string_pretty();
+        let s1 = r1.to_string_pretty();
+        let ss = r_strip.to_string_pretty();
+        assert!(s0.contains("image/png"));
+        assert!(s1.contains("image/png"));
+        assert_ne!(s0, s1, "t=0s and t=2s renders should differ");
+        assert!(ss.contains("image/png"));
     }
 
     #[test]

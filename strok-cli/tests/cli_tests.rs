@@ -2177,3 +2177,129 @@ documentsize 64x64
     cleanup(&strok_path);
     cleanup(&out);
 }
+
+#[test]
+fn animate_render_at_filmstrip_frames_and_mp4() {
+    let strok_path = write_temp_strok(
+        r#"documentsize 120x80
+
+palette
+  sky #060b1c
+  accent #4466aa
+
+scheme dawn
+  sky #eb8a64
+  accent #ffd670
+
+shape bg template=rectangle
+  fill $sky
+
+shape orb template=ellipse
+  fill $accent
+
+place sky shape=bg at=0,0 size=120x80
+place sun shape=orb at=lerp(15,95,$p),40 size=20x20
+  opacity 0.4+0.6*wave($p)
+
+timeline duration=1s fps=10
+  0s..1s scheme base -> dawn ease=in-out-sine
+  0s..1s sun scale 0.8 -> 1.2 ease=out
+"#,
+    );
+
+    // 1. render --at produces distinct frames at t=0s and t=1s
+    let out0 = temp_path("png");
+    let out1 = temp_path("png");
+    for (ts, out) in [("0s", &out0), ("1s", &out1)] {
+        let res = Command::new(env!("CARGO_BIN_EXE_strok"))
+            .arg("-f")
+            .arg(&strok_path)
+            .args(["render", "--at", ts, "--out", out.to_str().unwrap()])
+            .output()
+            .expect("run render --at");
+        assert!(
+            res.status.success(),
+            "render --at {ts} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let b0 = std::fs::read(&out0).unwrap();
+    let b1 = std::fs::read(&out1).unwrap();
+    assert_ne!(b0, b1, "t=0s and t=1s frames must differ");
+
+    // 2. inspect --svg --at evaluates Oklab scheme morph
+    let insp = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&strok_path)
+        .args(["inspect", "--svg", "--at", "0.5s"])
+        .output()
+        .expect("run inspect --svg --at");
+    assert!(insp.status.success());
+    let svg_mid = String::from_utf8_lossy(&insp.stdout);
+    assert!(!svg_mid.contains("#060b1c") && !svg_mid.contains("#eb8a64"));
+
+    // 3. animate --filmstrip writes a contact-sheet PNG
+    let strip = temp_path("png");
+    let res_strip = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&strok_path)
+        .args([
+            "animate",
+            "--filmstrip",
+            "4",
+            "--columns",
+            "2",
+            "--out",
+            strip.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run animate --filmstrip");
+    assert!(
+        res_strip.status.success(),
+        "animate --filmstrip failed: {}",
+        String::from_utf8_lossy(&res_strip.stderr)
+    );
+    let strip_bytes = std::fs::read(&strip).unwrap();
+    assert!(strip_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 4. animate --frames-dir writes 10 numbered PNGs
+    let frames_dir = temp_path("frames");
+    let res_frames = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&strok_path)
+        .args(["animate", "--frames-dir", frames_dir.to_str().unwrap()])
+        .output()
+        .expect("run animate --frames-dir");
+    assert!(
+        res_frames.status.success(),
+        "animate --frames-dir failed: {}",
+        String::from_utf8_lossy(&res_frames.stderr)
+    );
+    assert!(frames_dir.join("frame_0000.png").exists());
+    assert!(frames_dir.join("frame_0009.png").exists());
+
+    // 5. animate --out video.mp4 (when ffmpeg is installed on the host)
+    let mp4 = temp_path("mp4");
+    if Command::new("ffmpeg").arg("-version").output().is_ok() {
+        let res_mp4 = Command::new(env!("CARGO_BIN_EXE_strok"))
+            .arg("-f")
+            .arg(&strok_path)
+            .args(["animate", "--out", mp4.to_str().unwrap()])
+            .output()
+            .expect("run animate --out mp4");
+        assert!(
+            res_mp4.status.success(),
+            "animate --out mp4 failed: {}",
+            String::from_utf8_lossy(&res_mp4.stderr)
+        );
+        let meta = std::fs::metadata(&mp4).unwrap();
+        assert!(meta.len() > 500, "expected non-empty mp4 file");
+    }
+
+    cleanup(&strok_path);
+    cleanup(&out0);
+    cleanup(&out1);
+    cleanup(&strip);
+    cleanup(&mp4);
+    let _ = std::fs::remove_dir_all(&frames_dir);
+}

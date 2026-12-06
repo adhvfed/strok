@@ -1,3 +1,4 @@
+mod animate;
 mod cli;
 mod mcp;
 mod watch;
@@ -327,15 +328,32 @@ fn run() -> Result<()> {
                     detail,
                     json,
                     scheme,
+                    at,
                 } => {
                     let text = std::fs::read_to_string(path)
                         .with_context(|| format!("failed to read '{}'", file))?;
 
+                    let eval_scene = |scheme_opt: Option<&str>| -> Result<Scene> {
+                        if let Some(at_str) = at.as_deref() {
+                            let t = strok_core::animate::parse_time_secs(at_str)
+                                .with_context(|| format!("invalid --at timestamp '{}'", at_str))?;
+                            let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                            Ok(strok_core::animate::evaluate_source_at(
+                                &text,
+                                Some(path),
+                                tc,
+                                scheme_opt,
+                            )?)
+                        } else {
+                            let parsed = dsl_parse::parse_file_with_path(&text, path)?;
+                            Ok(resolve::apply_scheme(&parsed, scheme_opt)?)
+                        }
+                    };
+
                     // Structural snapshot (E3.2): --detail and/or --json. --json
                     // alone defaults to a structural snapshot.
                     if detail.is_some() || *json {
-                        let parsed = dsl_parse::parse_file_with_path(&text, path)?;
-                        let scene = resolve::apply_scheme(&parsed, scheme.as_deref())?;
+                        let scene = eval_scene(scheme.as_deref())?;
                         let level = match detail.as_deref() {
                             Some(d) => strok_core::query::Detail::parse(d).ok_or_else(|| {
                                 anyhow::anyhow!(
@@ -385,8 +403,7 @@ fn run() -> Result<()> {
                     }
 
                     if *svg {
-                        let parsed = dsl_parse::parse_file_with_path(&text, path)?;
-                        let scene = resolve::apply_scheme(&parsed, scheme.as_deref())?;
+                        let scene = eval_scene(scheme.as_deref())?;
                         if let Some(sel) = selector {
                             if scene.find_node(sel).is_some() {
                                 let svg_out = resolve::resolve_scene_single_node(&scene, sel);
@@ -442,6 +459,7 @@ fn run() -> Result<()> {
                                     nodes: vec![],
                                     imported_shape_names: Default::default(),
                                     repeat_expanded_nodes: Default::default(),
+                                    timeline: None,
                                 };
                                 let out = dsl_emit::emit_scene(&single_scene);
                                 // Strip documentsize line
@@ -534,10 +552,8 @@ fn run() -> Result<()> {
                     annotate,
                     outline,
                     scheme,
+                    at,
                 } => {
-                    let doc = Document::load(path)
-                        .with_context(|| format!("failed to load '{}'", file))?;
-
                     let region = region.as_deref().map(parse_region_spec).transpose()?;
                     let outline = parse_outline_selection(outline)?;
                     let opts = RenderOptions {
@@ -547,6 +563,39 @@ fn run() -> Result<()> {
                         color: color.clone(),
                         region,
                     };
+
+                    if let Some(at_str) = at.as_deref() {
+                        let t = strok_core::animate::parse_time_secs(at_str)
+                            .with_context(|| format!("invalid --at timestamp '{}'", at_str))?;
+                        let text = std::fs::read_to_string(path)
+                            .with_context(|| format!("failed to read '{}'", file))?;
+                        let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                        let scene = strok_core::animate::evaluate_source_at(
+                            &text,
+                            Some(path),
+                            tc,
+                            scheme.as_deref(),
+                        )?;
+                        let png = render_one(
+                            &scene,
+                            None,
+                            node.as_deref(),
+                            &opts,
+                            *annotate,
+                            outline.as_ref(),
+                        )?;
+                        match out {
+                            Some(p) => {
+                                std::fs::write(p, &png)?;
+                                eprintln!("rendered t={} to {}", at_str, p);
+                            }
+                            None => std::io::stdout().write_all(&png)?,
+                        }
+                        return Ok(());
+                    }
+
+                    let doc = Document::load(path)
+                        .with_context(|| format!("failed to load '{}'", file))?;
 
                     match doc.scene.as_ref() {
                         // v2 / arena documents: no colorschemes.
@@ -619,6 +668,105 @@ fn run() -> Result<()> {
                                 }
                             }
                         }
+                    }
+                }
+
+                Command::Animate {
+                    out,
+                    duration,
+                    fps,
+                    width,
+                    height,
+                    bg,
+                    color,
+                    scheme,
+                    crf,
+                    filmstrip,
+                    columns,
+                    frames_dir,
+                    workers,
+                } => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("failed to read '{}'", file))?;
+                    let parsed_duration = duration
+                        .as_deref()
+                        .map(|d| {
+                            strok_core::animate::parse_time_secs(d)
+                                .with_context(|| format!("invalid --duration '{}'", d))
+                        })
+                        .transpose()?;
+                    let anim_opts = animate::AnimateOptions {
+                        duration: parsed_duration,
+                        fps: *fps,
+                        width: *width,
+                        height: *height,
+                        background: bg.clone(),
+                        color: color.clone(),
+                        scheme: scheme.clone(),
+                        crf: *crf,
+                        workers: *workers,
+                    };
+
+                    if let Some(frame_count) = filmstrip {
+                        let (png, dur, tw, th) = animate::render_filmstrip_png(
+                            &text,
+                            Some(path),
+                            &anim_opts,
+                            *frame_count,
+                            *columns,
+                        )?;
+                        match out {
+                            Some(p) => {
+                                std::fs::write(p, &png)?;
+                                eprintln!(
+                                    "rendered {}-frame filmstrip ({}x{} tiles, {}s) to {}",
+                                    frame_count,
+                                    tw,
+                                    th,
+                                    strok_core::types::fmt_num(dur),
+                                    p
+                                );
+                            }
+                            None => std::io::stdout().write_all(&png)?,
+                        }
+                    } else if let Some(dir) = frames_dir {
+                        let report = animate::render_frames_dir(
+                            &text,
+                            Some(path),
+                            &anim_opts,
+                            Path::new(dir),
+                        )?;
+                        eprintln!(
+                            "rendered {} frames ({}x{} @ {}fps, {}s) to {} in {:.2}s",
+                            report.frames,
+                            report.width,
+                            report.height,
+                            strok_core::types::fmt_num(report.fps),
+                            strok_core::types::fmt_num(report.duration),
+                            report.out_path.display(),
+                            report.elapsed_secs
+                        );
+                    } else if let Some(out_path) = out {
+                        let report = animate::render_video(
+                            &text,
+                            Some(path),
+                            &anim_opts,
+                            Path::new(out_path),
+                        )?;
+                        eprintln!(
+                            "encoded {} frames ({}x{} @ {}fps, {}s) to {} in {:.2}s",
+                            report.frames,
+                            report.width,
+                            report.height,
+                            strok_core::types::fmt_num(report.fps),
+                            strok_core::types::fmt_num(report.duration),
+                            report.out_path.display(),
+                            report.elapsed_secs
+                        );
+                    } else {
+                        anyhow::bail!(
+                            "animate requires --out <video.mp4|.webm|.gif>, --filmstrip <N>, or --frames-dir <dir>"
+                        );
                     }
                 }
 

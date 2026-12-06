@@ -8,6 +8,9 @@ use crate::scene::*;
 use crate::shape::*;
 use crate::types::*;
 
+use crate::animate::{
+    parse_time_secs, AnimProp, AnimValue, Easing, TimeContext, Timeline, Track, TrackKind,
+};
 use crate::diagnostics::{suggest, Diagnostic};
 use crate::expr::{eval_scalar, Env};
 use std::collections::HashSet;
@@ -37,6 +40,7 @@ const TOP_LEVEL_KEYWORDS: &[&str] = &[
     "frame",
     "component",
     "instance",
+    "timeline",
 ];
 
 /// Valid operations inside a `shape` block (for suggestions, E3.1).
@@ -77,8 +81,17 @@ const SHAPE_OPS: &[&str] = &[
 
 /// Parse a .strok v3 file into a Scene.
 pub fn parse_file(input: &str) -> Result<Scene> {
+    parse_file_at(input, TimeContext::default())
+}
+
+/// Parse a .strok v3 file into a Scene evaluated at a specific [`TimeContext`].
+///
+/// Procedural `$t`, `$p`, `$frame`, `$fps`, and `$duration` expressions are
+/// evaluated against `time` (with `duration` and `fps` inferred from any
+/// top-level `timeline` block when `time.duration == 0`).
+pub fn parse_file_at(input: &str, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
-    let mut parser = LineParser::new(lines);
+    let mut parser = LineParser::new_with_time(lines, time);
     parser.parse_scene()
 }
 
@@ -97,8 +110,13 @@ pub fn parse_file_recover(input: &str) -> (Scene, Vec<Diagnostic>) {
 
 /// Parse a .strok file with a known file path, enabling `use` imports.
 pub fn parse_file_with_path(input: &str, file_path: &Path) -> Result<Scene> {
+    parse_file_with_path_at(input, file_path, TimeContext::default())
+}
+
+/// Parse a .strok file with a known file path at a specific [`TimeContext`].
+pub fn parse_file_with_path_at(input: &str, file_path: &Path, time: TimeContext) -> Result<Scene> {
     let lines = tokenize_lines(input);
-    let mut parser = LineParser::new(lines);
+    let mut parser = LineParser::new_with_time(lines, time);
     let mut scene = parser.parse_scene()?;
 
     // Resolve imports
@@ -348,10 +366,25 @@ struct LineParser {
 
 impl LineParser {
     fn new(lines: Vec<Line>) -> Self {
+        Self::new_with_time(lines, TimeContext::default())
+    }
+
+    fn new_with_time(lines: Vec<Line>, mut time: TimeContext) -> Self {
+        // Pre-scan any top-level `timeline` header so `$duration`, `$fps`, and
+        // `$p` resolve accurately even when `timeline` appears near the end of
+        // the file.
+        if time.duration <= 0.0 {
+            if let Some((dur, fps)) = prescan_timeline_header(&lines) {
+                time.duration = dur;
+                if let Some(f) = fps {
+                    time.fps = f;
+                }
+            }
+        }
         Self {
             lines,
             pos: 0,
-            env: Env::new(),
+            env: Env::with_time(time),
         }
     }
 
@@ -532,7 +565,7 @@ impl LineParser {
             "createlink" => {
                 let line = self.advance().clone();
                 let body = self.collect_body(base_indent);
-                let (link, shape) = parse_link_line(&line, &body)?;
+                let (link, shape) = parse_link_line(&line, &body, &self.env)?;
                 scene.nodes.push(SceneNode::Link(link));
                 scene.shapes.push(shape);
             }
@@ -576,6 +609,18 @@ impl LineParser {
                 self.collect_body(base_indent); // instances are single-line; ignore stray body
                 let instance = parse_instance_line(&line, &self.env)?;
                 scene.nodes.push(SceneNode::Instance(instance));
+            }
+            "timeline" => {
+                let line = self.advance().clone();
+                let body = self.collect_body(base_indent);
+                if scene.timeline.is_some() {
+                    return Err(parse_err(
+                        &line,
+                        "duplicate timeline block (only one timeline per document is supported)",
+                    ));
+                }
+                let timeline = parse_timeline_block(&line, &body, &self.env)?;
+                scene.timeline = Some(timeline);
             }
             "unlink" | "reorder" => {
                 self.advance();
@@ -687,13 +732,13 @@ fn parse_shape_line(line: &Line, body: &[Line], env: &Env) -> Result<Shape> {
             "fill" => shape.operations.push(parse_fill(body_line)?),
             "fill-rule" => shape.operations.push(parse_fill_rule(body_line)?),
             "stroke" => shape.operations.push(parse_stroke(body_line)?),
-            "stroke-width" => shape.operations.push(parse_stroke_width(body_line)?),
+            "stroke-width" => shape.operations.push(parse_stroke_width(body_line, env)?),
             "stroke-linecap" => shape.operations.push(parse_stroke_linecap(body_line)?),
             "stroke-linejoin" => shape.operations.push(parse_stroke_linejoin(body_line)?),
             "stroke-miterlimit" => shape.operations.push(parse_stroke_miterlimit(body_line)?),
             "stroke-dasharray" => shape.operations.push(parse_stroke_dasharray(body_line)?),
-            "opacity" => shape.operations.push(parse_opacity(body_line)?),
-            "blur" => shape.operations.push(parse_blur(body_line)?),
+            "opacity" => shape.operations.push(parse_opacity(body_line, env)?),
+            "blur" => shape.operations.push(parse_blur(body_line, env)?),
             "content" => shape.operations.push(parse_content(body_line)?),
             "font-size" => shape.operations.push(parse_font_size(body_line)?),
             "font-family" => shape.operations.push(parse_font_family(body_line)?),
@@ -1131,13 +1176,21 @@ fn parse_stroke(line: &Line) -> Result<Operation> {
     Ok(Operation::Stroke(Color::parse(&line.tokens[1])?))
 }
 
-fn parse_stroke_width(line: &Line) -> Result<Operation> {
+fn parse_stroke_width(line: &Line, env: &Env) -> Result<Operation> {
     if line.tokens.len() < 2 {
         return Err(parse_err(line, "stroke-width requires a value"));
     }
-    Ok(Operation::StrokeWidth(AbsoluteSize::parse(
-        &line.tokens[1],
-    )?))
+    if line.tokens.len() == 2 {
+        if let Ok(sz) = AbsoluteSize::parse(&line.tokens[1]) {
+            return Ok(Operation::StrokeWidth(sz));
+        }
+    }
+    let expr = line.tokens[1..].join("");
+    let val = eval_scalar_l(line, &expr, env)?;
+    if val < 0.0 || !val.is_finite() {
+        return Err(parse_err(line, "stroke-width must be non-negative"));
+    }
+    Ok(Operation::StrokeWidth(AbsoluteSize(val)))
 }
 
 fn parse_stroke_linecap(line: &Line) -> Result<Operation> {
@@ -1195,23 +1248,39 @@ fn parse_stroke_dasharray(line: &Line) -> Result<Operation> {
     Ok(Operation::StrokeDasharray(values))
 }
 
-fn parse_opacity(line: &Line) -> Result<Operation> {
+fn parse_opacity(line: &Line, env: &Env) -> Result<Operation> {
     if line.tokens.len() < 2 {
         return Err(parse_err(line, "opacity requires a value"));
     }
-    Ok(Operation::Opacity(NormalizedAmount::parse(
-        &line.tokens[1],
-    )?))
+    if line.tokens.len() == 2 {
+        if let Ok(amount) = NormalizedAmount::parse(&line.tokens[1]) {
+            return Ok(Operation::Opacity(amount));
+        }
+        // Keep strict validation for plain out-of-range numeric literals (e.g. `opacity 1.5`).
+        if line.tokens[1].parse::<f64>().is_ok() {
+            return Ok(Operation::Opacity(NormalizedAmount::parse(
+                &line.tokens[1],
+            )?));
+        }
+    }
+    let expr = line.tokens[1..].join("");
+    let val = eval_scalar_l(line, &expr, env)?;
+    Ok(Operation::Opacity(NormalizedAmount(val.clamp(0.0, 1.0))))
 }
 
-fn parse_blur(line: &Line) -> Result<Operation> {
+fn parse_blur(line: &Line, env: &Env) -> Result<Operation> {
     if line.tokens.len() < 2 {
         return Err(parse_err(line, "blur requires a radius value"));
     }
-    let radius: f64 = line.tokens[1]
-        .parse()
-        .map_err(|_| parse_err(line, "invalid blur radius"))?;
-    Ok(Operation::Blur(radius))
+    if line.tokens.len() == 2 {
+        if let Ok(radius) = line.tokens[1].parse::<f64>() {
+            return Ok(Operation::Blur(radius));
+        }
+    }
+    let expr = line.tokens[1..].join("");
+    let radius =
+        eval_scalar_l(line, &expr, env).map_err(|_| parse_err(line, "invalid blur radius"))?;
+    Ok(Operation::Blur(radius.max(0.0)))
 }
 
 fn parse_content(line: &Line) -> Result<Operation> {
@@ -1477,13 +1546,13 @@ fn parse_boolean_block(line: &Line, body: &[Line], env: &Env) -> Result<Boolean>
             "fill" => operations.push(parse_fill(body_line)?),
             "fill-rule" => operations.push(parse_fill_rule(body_line)?),
             "stroke" => operations.push(parse_stroke(body_line)?),
-            "stroke-width" => operations.push(parse_stroke_width(body_line)?),
+            "stroke-width" => operations.push(parse_stroke_width(body_line, env)?),
             "stroke-linecap" => operations.push(parse_stroke_linecap(body_line)?),
             "stroke-linejoin" => operations.push(parse_stroke_linejoin(body_line)?),
             "stroke-miterlimit" => operations.push(parse_stroke_miterlimit(body_line)?),
             "stroke-dasharray" => operations.push(parse_stroke_dasharray(body_line)?),
-            "opacity" => operations.push(parse_opacity(body_line)?),
-            "blur" => operations.push(parse_blur(body_line)?),
+            "opacity" => operations.push(parse_opacity(body_line, env)?),
+            "blur" => operations.push(parse_blur(body_line, env)?),
             keyword => {
                 if let Some(d) = slash_comment_diag(body_line) {
                     return Err(StrokError::ParseDiagnostics(vec![d]));
@@ -1518,7 +1587,7 @@ fn parse_boolean_block(line: &Line, body: &[Line], env: &Env) -> Result<Boolean>
 /// Parse createlink: returns (Link, Shape).
 /// The Link tracks inheritance. The Shape is a placeable entry
 /// with override attrs that resolves geometry from its source.
-fn parse_link_line(line: &Line, body: &[Line]) -> Result<(Link, Shape)> {
+fn parse_link_line(line: &Line, body: &[Line], env: &Env) -> Result<(Link, Shape)> {
     if line.tokens.len() < 2 {
         return Err(parse_err(line, "createlink requires a name"));
     }
@@ -1545,13 +1614,13 @@ fn parse_link_line(line: &Line, body: &[Line]) -> Result<(Link, Shape)> {
             "fill" => operations.push(parse_fill(body_line)?),
             "fill-rule" => operations.push(parse_fill_rule(body_line)?),
             "stroke" => operations.push(parse_stroke(body_line)?),
-            "stroke-width" => operations.push(parse_stroke_width(body_line)?),
+            "stroke-width" => operations.push(parse_stroke_width(body_line, env)?),
             "stroke-linecap" => operations.push(parse_stroke_linecap(body_line)?),
             "stroke-linejoin" => operations.push(parse_stroke_linejoin(body_line)?),
             "stroke-miterlimit" => operations.push(parse_stroke_miterlimit(body_line)?),
             "stroke-dasharray" => operations.push(parse_stroke_dasharray(body_line)?),
-            "opacity" => operations.push(parse_opacity(body_line)?),
-            "blur" => operations.push(parse_blur(body_line)?),
+            "opacity" => operations.push(parse_opacity(body_line, env)?),
+            "blur" => operations.push(parse_blur(body_line, env)?),
             "text-anchor" => operations.push(parse_text_anchor(body_line)?),
             "applyeffect" => effects.push(parse_effect(body_line)?),
             _ => {
@@ -2220,6 +2289,7 @@ fn parse_prop_list(line: &Line, raw: &str) -> Result<Vec<(String, String)>> {
 // ── Defaults parsing ─────────────────────────────────────────────────
 
 fn parse_defaults_body(body: &[Line]) -> Result<Vec<Operation>> {
+    let empty_env = Env::new();
     let mut ops = Vec::new();
     for line in body {
         if line.tokens.is_empty() {
@@ -2229,13 +2299,13 @@ fn parse_defaults_body(body: &[Line]) -> Result<Vec<Operation>> {
             "fill" => ops.push(parse_fill(line)?),
             "fill-rule" => ops.push(parse_fill_rule(line)?),
             "stroke" => ops.push(parse_stroke(line)?),
-            "stroke-width" => ops.push(parse_stroke_width(line)?),
+            "stroke-width" => ops.push(parse_stroke_width(line, &empty_env)?),
             "stroke-linecap" => ops.push(parse_stroke_linecap(line)?),
             "stroke-linejoin" => ops.push(parse_stroke_linejoin(line)?),
             "stroke-miterlimit" => ops.push(parse_stroke_miterlimit(line)?),
             "stroke-dasharray" => ops.push(parse_stroke_dasharray(line)?),
-            "opacity" => ops.push(parse_opacity(line)?),
-            "blur" => ops.push(parse_blur(line)?),
+            "opacity" => ops.push(parse_opacity(line, &empty_env)?),
+            "blur" => ops.push(parse_blur(line, &empty_env)?),
             "text-anchor" => ops.push(parse_text_anchor(line)?),
             _ => {
                 if let Some(d) = slash_comment_diag(line) {
@@ -2331,41 +2401,302 @@ fn eval_scalar_l(line: &Line, s: &str, env: &Env) -> Result<f64> {
     })
 }
 
+/// Split `s` on a single top-level (paren-depth 0) comma, so function calls
+/// like `lerp(10,200,$p),100` don't split on internal argument commas.
+fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth: usize = 0;
+    let mut split_at: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if split_at.is_some() {
+                    return None;
+                }
+                split_at = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    split_at.map(|i| (&s[..i], &s[i + 1..]))
+}
+
+/// Split `s` on a single top-level `x` dimension separator, ignoring any `x`
+/// inside parentheses, directly after `$` (like `$x`), or inside a function
+/// call identifier (like `max(...)`, `mix(...)`, `exp(...)`).
+fn split_top_level_dim_x(s: &str) -> Option<(&str, &str)> {
+    let mut depth: usize = 0;
+    let mut split_at: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            'x' if depth == 0 => {
+                if s[..idx].ends_with('$') {
+                    continue;
+                }
+                let rest = &s[idx + 1..];
+                let after_ident =
+                    rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                if after_ident.starts_with('(') {
+                    continue;
+                }
+                if split_at.is_some() {
+                    return None;
+                }
+                split_at = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    split_at.map(|i| (&s[..i], &s[i + 1..]))
+}
+
 /// Evaluate an `x,y` coordinate pair where each component may be an expression.
 fn eval_coord(line: &Line, s: &str, env: &Env) -> Result<(f64, f64)> {
-    let parts: Vec<&str> = s.split(',').collect();
-    if parts.len() != 2 {
+    let Some((x_raw, y_raw)) = split_top_level_comma(s) else {
         return Err(parse_err(
             line,
             &format!("expected PointCoord (x,y), got '{}'", s),
         ));
-    }
+    };
     Ok((
-        eval_scalar_l(line, parts[0], env)?,
-        eval_scalar_l(line, parts[1], env)?,
+        eval_scalar_l(line, x_raw, env)?,
+        eval_scalar_l(line, y_raw, env)?,
     ))
 }
 
 /// Evaluate a `WxH` dimension where each component may be an expression. Plain
 /// `WxH` fast-paths through [`Dimension::parse`] (byte-identical round-trip); an
-/// expression form splits on `x`. **Caveat:** because the separator is the
-/// literal `x`, a dimension expression must not reference a `$name` containing a
-/// literal `x` — write `$w*2` rather than `$boxwidth` in a `size=` expression.
+/// expression form splits on top-level `x`. **Caveat:** because the separator
+/// is the literal `x`, a dimension expression must not reference a `$name`
+/// containing a literal `x` (other than `$x`) — write `$w*2` rather than
+/// `$boxwidth` in a `size=` expression.
 fn eval_dimension(line: &Line, s: &str, env: &Env) -> Result<Dimension> {
     if let Ok(d) = Dimension::parse(s) {
         return Ok(d);
     }
-    let parts: Vec<&str> = s.split('x').collect();
-    if parts.len() != 2 {
+    let Some((w_raw, h_raw)) = split_top_level_dim_x(s) else {
         return Err(parse_err(
             line,
             &format!("expected Dimension (WxH), got '{}'", s),
         ));
-    }
+    };
     Ok(Dimension {
-        w: eval_scalar_l(line, parts[0], env)?,
-        h: eval_scalar_l(line, parts[1], env)?,
+        w: eval_scalar_l(line, w_raw, env)?,
+        h: eval_scalar_l(line, h_raw, env)?,
     })
+}
+
+// ── Timeline parsing (Strøk Motion) ───────────────────────────────────
+
+/// Pre-scan top-level `timeline` header for `(duration, Option<fps>)` so
+/// `$duration`, `$fps`, and `$p` are available before the `timeline` block is
+/// reached.
+fn prescan_timeline_header(lines: &[Line]) -> Option<(f64, Option<f64>)> {
+    for line in lines {
+        if line.indent == 0 && line.tokens.first().map(String::as_str) == Some("timeline") {
+            let attrs = parse_kv_attrs(&line.tokens[1..]);
+            let dur = attrs
+                .get("duration")
+                .and_then(|v| parse_time_secs(v).ok())
+                .filter(|d| *d > 0.0 && d.is_finite())?;
+            let fps = attrs
+                .get("fps")
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|f| *f > 0.0 && f.is_finite());
+            return Some((dur, fps));
+        }
+    }
+    None
+}
+
+/// Parse a top-level `timeline duration=6s [fps=30]` block.
+fn parse_timeline_block(line: &Line, body: &[Line], env: &Env) -> Result<Timeline> {
+    let attrs = parse_kv_attrs(&line.tokens[1..]);
+    let duration_str = attrs.get("duration").ok_or_else(|| {
+        parse_err(
+            line,
+            "timeline requires duration= (e.g. `timeline duration=6s fps=30`)",
+        )
+    })?;
+    let duration = parse_time_secs(duration_str)
+        .map_err(|e| parse_err(line, &format!("invalid timeline duration: {e}")))?;
+    if duration <= 0.0 || !duration.is_finite() {
+        return Err(parse_err(line, "timeline duration must be greater than 0"));
+    }
+
+    let fps = match attrs.get("fps") {
+        Some(raw) => {
+            let f: f64 = raw
+                .parse()
+                .map_err(|_| parse_err(line, &format!("invalid timeline fps '{}'", raw)))?;
+            if f <= 0.0 || !f.is_finite() {
+                return Err(parse_err(line, "timeline fps must be greater than 0"));
+            }
+            f
+        }
+        None => 30.0,
+    };
+
+    let mut tracks = Vec::new();
+    for body_line in body {
+        if body_line.tokens.is_empty() {
+            continue;
+        }
+        if let Some(d) = slash_comment_diag(body_line) {
+            return Err(StrokError::ParseDiagnostics(vec![d]));
+        }
+        tracks.push(parse_timeline_track(body_line, env)?);
+    }
+
+    Ok(Timeline {
+        duration,
+        fps,
+        tracks,
+    })
+}
+
+/// Parse one track line inside a `timeline` block:
+/// - `<start>..<end> scheme <from> -> <to> [ease=<curve>]`
+/// - `<start>..<end> token <name> <from_hex> -> <to_hex> [ease=<curve>]`
+/// - `<start>..<end> <target> <prop> <from> -> <to> [ease=<curve>]`
+fn parse_timeline_track(line: &Line, env: &Env) -> Result<Track> {
+    if line.tokens.len() < 5 {
+        return Err(parse_err(
+            line,
+            "timeline track expects `<start>..<end> <target> <prop> <from> -> <to> [ease=...]`",
+        ));
+    }
+
+    let span_raw = &line.tokens[0];
+    let Some((start_raw, end_raw)) = span_raw.split_once("..") else {
+        return Err(parse_err(
+            line,
+            &format!(
+                "expected time range '<start>..<end>' (e.g. `0s..6s`), got '{}'",
+                span_raw
+            ),
+        ));
+    };
+    let start = parse_time_secs(start_raw)
+        .map_err(|e| parse_err(line, &format!("invalid track start time: {e}")))?;
+    let end = parse_time_secs(end_raw)
+        .map_err(|e| parse_err(line, &format!("invalid track end time: {e}")))?;
+    if end < start {
+        return Err(parse_err(
+            line,
+            &format!(
+                "track end time ({}) cannot be before start time ({})",
+                end_raw, start_raw
+            ),
+        ));
+    }
+
+    // Separate trailing key=value options (currently `ease=...`) from positional tokens.
+    let mut positional: Vec<&str> = Vec::new();
+    let mut easing = Easing::Linear;
+    for tok in &line.tokens[1..] {
+        if let Some(val) = tok.strip_prefix("ease=") {
+            easing = Easing::parse(val).map_err(|e| parse_err(line, &format!("{e}")))?;
+        } else {
+            positional.push(tok.as_str());
+        }
+    }
+
+    let kind = match positional.as_slice() {
+        ["scheme", from, "->", to] => TrackKind::Scheme {
+            from: (*from).to_string(),
+            to: (*to).to_string(),
+        },
+        ["token", raw_name, from, "->", to] => {
+            let token = raw_name.strip_prefix('$').unwrap_or(raw_name).to_string();
+            let from_hex = match Color::parse(from)? {
+                Color::Hex(h) => h,
+                _ => {
+                    return Err(parse_err(
+                        line,
+                        &format!("timeline token color '{}' must be a hex color", from),
+                    ))
+                }
+            };
+            let to_hex = match Color::parse(to)? {
+                Color::Hex(h) => h,
+                _ => {
+                    return Err(parse_err(
+                        line,
+                        &format!("timeline token color '{}' must be a hex color", to),
+                    ))
+                }
+            };
+            TrackKind::TokenColor {
+                token,
+                from: from_hex,
+                to: to_hex,
+            }
+        }
+        [target, prop_raw, from_raw, "->", to_raw] => {
+            let prop = AnimProp::parse(prop_raw).map_err(|e| parse_err(line, &format!("{e}")))?;
+            let from = parse_anim_endpoint(line, prop, from_raw, env)?;
+            let to = parse_anim_endpoint(line, prop, to_raw, env)?;
+            TrackKind::NodeProp {
+                target: (*target).to_string(),
+                prop,
+                from,
+                to,
+            }
+        }
+        _ => {
+            return Err(parse_err(
+                line,
+                "expected `<start>..<end> <target> <prop> <from> -> <to> [ease=...]`,                  `<start>..<end> scheme <from> -> <to>`, or                  `<start>..<end> token <name> <#hex> -> <#hex>`",
+            ));
+        }
+    };
+
+    Ok(Track {
+        start,
+        end,
+        kind,
+        easing,
+    })
+}
+
+/// Parse a timeline `from`/`to` endpoint for `prop`, allowing `let` variables
+/// and scalar expressions on numeric properties.
+fn parse_anim_endpoint(line: &Line, prop: AnimProp, raw: &str, env: &Env) -> Result<AnimValue> {
+    if let Ok(v) = AnimValue::parse_for(prop, raw) {
+        return Ok(v);
+    }
+    match prop {
+        AnimProp::At | AnimProp::Offset => {
+            let (x, y) = eval_coord(line, raw, env)?;
+            Ok(AnimValue::Pair(x, y))
+        }
+        AnimProp::Size => {
+            let d = eval_dimension(line, raw, env)?;
+            Ok(AnimValue::Pair(d.w, d.h))
+        }
+        AnimProp::Scale => {
+            if let Some((sx_raw, sy_raw)) = split_top_level_comma(raw) {
+                Ok(AnimValue::Pair(
+                    eval_scalar_l(line, sx_raw, env)?,
+                    eval_scalar_l(line, sy_raw, env)?,
+                ))
+            } else {
+                Ok(AnimValue::Scalar(eval_scalar_l(line, raw, env)?))
+            }
+        }
+        AnimProp::Rotation => {
+            let r = eval_rotation(line, raw, env)?;
+            Ok(AnimValue::Scalar(r.0))
+        }
+        AnimProp::Opacity | AnimProp::Blur => Ok(AnimValue::Scalar(eval_scalar_l(line, raw, env)?)),
+        AnimProp::Fill | AnimProp::Stroke => {
+            AnimValue::parse_for(prop, raw).map_err(|e| parse_err(line, &format!("{e}")))
+        }
+    }
 }
 
 /// Evaluate a `rotation=` value: plain `N` / `Ndeg` fast-path through
@@ -2592,7 +2923,7 @@ fn expand_node(line: &Line, body: &[Line], context: &mut ExpansionContext<'_>) -
             context.out_nodes.push(SceneNode::Group(group));
         }
         "createlink" => {
-            let (mut link, mut shape) = parse_link_line(line, body)?;
+            let (mut link, mut shape) = parse_link_line(line, body, context.env)?;
             let new_name = format!("{}{}", link.name, context.suffix);
             rewrite_ref(&mut link.source, context.rename, context.suffix);
             link.name = new_name.clone();

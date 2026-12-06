@@ -436,6 +436,7 @@ fn scene_strategy() -> impl Strategy<Value = Scene> {
             nodes: places.into_iter().map(SceneNode::Place).collect(),
             imported_shape_names: Default::default(),
             repeat_expanded_nodes: Default::default(),
+            timeline: None,
         })
 }
 

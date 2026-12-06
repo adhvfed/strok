@@ -263,6 +263,8 @@ pub struct Scene {
     /// Excluded from `PartialEq` via [`RepeatProvenance`] so round-trip
     /// equality holds after `emit_scene` flattens `repeat` blocks.
     pub repeat_expanded_nodes: RepeatProvenance,
+    /// Optional animation timeline (`timeline duration=... fps=...`).
+    pub timeline: Option<crate::animate::Timeline>,
 }
 
 impl Scene {
@@ -279,6 +281,7 @@ impl Scene {
             nodes: Vec::new(),
             imported_shape_names: std::collections::BTreeSet::new(),
             repeat_expanded_nodes: RepeatProvenance::default(),
+            timeline: None,
         }
     }
 
@@ -603,6 +606,7 @@ mod tests {
             components: Vec::new(),
             imported_shape_names: Default::default(),
             repeat_expanded_nodes: Default::default(),
+            timeline: None,
             nodes: vec![SceneNode::Group(Group {
                 name: "bloom".to_string(),
                 children: vec![SceneNode::Place(Place {

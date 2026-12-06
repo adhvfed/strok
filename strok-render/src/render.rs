@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use strok_core::document::Document;
 use strok_core::emit;
 use thiserror::Error;
@@ -22,7 +24,7 @@ pub struct RenderRegion {
     pub height: f64,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub struct RenderOptions {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -34,6 +36,229 @@ pub struct RenderOptions {
     /// Optional crop in document coordinates. Rendering a focused region at a
     /// large output size is useful for inspecting fine geometry and materials.
     pub region: Option<RenderRegion>,
+}
+
+/// Reusable rasterization context that caches system fonts once across many
+/// frames (essential for fast multi-frame video & filmstrip rendering).
+///
+/// `RenderContext` is `Send + Sync` and can be shared across worker threads
+/// without locking.
+#[derive(Clone)]
+pub struct RenderContext {
+    fontdb: Arc<resvg::usvg::fontdb::Database>,
+}
+
+impl Default for RenderContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderContext {
+    /// Load system fonts once and build a reusable render context.
+    pub fn new() -> Self {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Self {
+            fontdb: Arc::new(db),
+        }
+    }
+
+    /// Render a resolved [`Document`] to PNG bytes using the cached font database.
+    pub fn render_to_png(
+        &self,
+        doc: &Document,
+        opts: &RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let svg_str = emit::emit_document(doc);
+        let (source_w, source_h) = opts
+            .region
+            .map(|region| (region.width, region.height))
+            .unwrap_or((doc.width, doc.height));
+        let (w, h) = target_dimensions(source_w, source_h, opts.width, opts.height);
+        self.render_svg_to_png(&svg_str, w, h, doc.width, doc.height, opts)
+    }
+
+    /// Render a resolved [`Document`] to straight-alpha RGBA8 bytes (`target_w * target_h * 4`),
+    /// suitable for piping directly into video encoders like `ffmpeg`.
+    pub fn render_to_rgba(
+        &self,
+        doc: &Document,
+        target_w: u32,
+        target_h: u32,
+        opts: &RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let svg_str = emit::emit_document(doc);
+        self.render_svg_to_rgba(&svg_str, target_w, target_h, doc.width, doc.height, opts)
+    }
+
+    /// Render an SVG string to PNG bytes using the cached font database.
+    pub fn render_svg_to_png(
+        &self,
+        svg: &str,
+        target_w: u32,
+        target_h: u32,
+        doc_w: f64,
+        doc_h: f64,
+        opts: &RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let pixmap = self.render_svg_to_pixmap(svg, target_w, target_h, doc_w, doc_h, opts)?;
+        pixmap
+            .encode_png()
+            .map_err(|e| RenderError::PngEncode(e.to_string()))
+    }
+
+    /// Render an SVG string to straight-alpha RGBA8 bytes (`target_w * target_h * 4`).
+    pub fn render_svg_to_rgba(
+        &self,
+        svg: &str,
+        target_w: u32,
+        target_h: u32,
+        doc_w: f64,
+        doc_h: f64,
+        opts: &RenderOptions,
+    ) -> Result<Vec<u8>, RenderError> {
+        let pixmap = self.render_svg_to_pixmap(svg, target_w, target_h, doc_w, doc_h, opts)?;
+        Ok(unpremultiply_rgba(pixmap.data()))
+    }
+
+    fn render_svg_to_pixmap(
+        &self,
+        svg: &str,
+        target_w: u32,
+        target_h: u32,
+        doc_w: f64,
+        doc_h: f64,
+        opts: &RenderOptions,
+    ) -> Result<resvg::tiny_skia::Pixmap, RenderError> {
+        let ink = opts.color.as_deref().unwrap_or("#000000");
+        let svg_owned;
+        let svg = if svg.contains("currentColor") {
+            svg_owned = svg.replace("currentColor", ink);
+            svg_owned.as_str()
+        } else {
+            svg
+        };
+
+        let opt = resvg::usvg::Options {
+            fontdb: Arc::clone(&self.fontdb),
+            ..Default::default()
+        };
+        let tree = resvg::usvg::Tree::from_str(svg, &opt)
+            .map_err(|e| RenderError::SvgParse(e.to_string()))?;
+
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)
+            .ok_or_else(|| RenderError::Render("failed to create pixmap".to_string()))?;
+
+        if let Some(ref bg) = opts.background {
+            if let Some(color) = parse_color(bg) {
+                pixmap.fill(color);
+            }
+        }
+
+        let (source_x, source_y, source_w, source_h) = match opts.region {
+            Some(region) => {
+                validate_region(region, doc_w, doc_h)?;
+                (region.x, region.y, region.width, region.height)
+            }
+            None => (0.0, 0.0, doc_w, doc_h),
+        };
+        let sx = target_w as f32 / source_w as f32;
+        let sy = target_h as f32 / source_h as f32;
+        let transform = resvg::tiny_skia::Transform::from_row(
+            sx,
+            0.0,
+            0.0,
+            sy,
+            -(source_x as f32) * sx,
+            -(source_y as f32) * sy,
+        );
+
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        Ok(pixmap)
+    }
+}
+
+/// Convert premultiplied RGBA8 pixels (from `tiny_skia::Pixmap`) into straight-alpha RGBA8.
+fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(premul.len());
+    for &[r, g, b, a] in premul.as_chunks::<4>().0 {
+        if a == 255 || a == 0 {
+            out.extend_from_slice(&[r, g, b, a]);
+        } else {
+            let a32 = a as u32;
+            let half = a32 / 2;
+            let ur = ((r as u32 * 255 + half) / a32).min(255) as u8;
+            let ug = ((g as u32 * 255 + half) / a32).min(255) as u8;
+            let ub = ((b as u32 * 255 + half) / a32).min(255) as u8;
+            out.extend_from_slice(&[ur, ug, ub, a]);
+        }
+    }
+    out
+}
+
+/// Inject a clean top-left timestamp badge into an SVG document string for
+/// filmstrip contact sheets so every frame is self-describing at a glance.
+pub fn stamp_timestamp_badge(svg: &str, doc_w: f64, doc_h: f64, label: &str) -> String {
+    let min_dim = doc_w.min(doc_h).max(16.0);
+    let font_size = (min_dim * 0.055).clamp(2.4, 28.0);
+    let pad_x = font_size * 0.65;
+    let pad_y = font_size * 0.42;
+    let margin = (min_dim * 0.03).clamp(1.2, 20.0);
+    let char_w = font_size * 0.62;
+    let badge_w = (label.chars().count() as f64 * char_w + pad_x * 2.0).max(font_size * 2.5);
+    let badge_h = font_size + pad_y * 2.0;
+    let rx = badge_h * 0.28;
+    let text_x = margin + pad_x;
+    let text_y = margin + pad_y + font_size * 0.82;
+    let stroke_w = (font_size * 0.06).clamp(0.25, 1.5);
+    let escaped = escape_xml_text(label);
+
+    let overlay = format!(
+        concat!(
+            "<g id=\"strok-filmstrip-badge\">",
+            "<rect x=\"{margin:.2}\" y=\"{margin:.2}\" width=\"{badge_w:.2}\" height=\"{badge_h:.2}\" ",
+            "rx=\"{rx:.2}\" fill=\"#090d18\" fill-opacity=\"0.80\" ",
+            "stroke=\"#ffffff\" stroke-opacity=\"0.24\" stroke-width=\"{stroke_w:.2}\"/>",
+            "<text x=\"{text_x:.2}\" y=\"{text_y:.2}\" fill=\"#f8fafc\" ",
+            "font-family=\"ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace\" ",
+            "font-size=\"{font_size:.2}\" font-weight=\"600\">{escaped}</text>",
+            "</g>"
+        ),
+        margin = margin,
+        badge_w = badge_w,
+        badge_h = badge_h,
+        rx = rx,
+        stroke_w = stroke_w,
+        text_x = text_x,
+        text_y = text_y,
+        font_size = font_size,
+        escaped = escaped,
+    );
+
+    if let Some(idx) = svg.rfind("</svg>") {
+        let mut out = String::with_capacity(svg.len() + overlay.len());
+        out.push_str(&svg[..idx]);
+        out.push_str(&overlay);
+        out.push_str(&svg[idx..]);
+        out
+    } else {
+        format!("{svg}{overlay}")
+    }
+}
+
+fn escape_xml_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub fn render_to_png(doc: &Document, opts: &RenderOptions) -> Result<Vec<u8>, RenderError> {
@@ -80,55 +305,8 @@ pub fn render_svg_string(
     doc_h: f64,
     opts: &RenderOptions,
 ) -> Result<Vec<u8>, RenderError> {
-    // `currentColor` has no meaning to a standalone rasterizer (no inherited
-    // `color`). Substitute the caller's color (default black) before parsing so
-    // icons authored with `currentColor` render with a concrete ink.
-    let ink = opts.color.as_deref().unwrap_or("#000000");
-    let svg_owned;
-    let svg = if svg.contains("currentColor") {
-        svg_owned = svg.replace("currentColor", ink);
-        svg_owned.as_str()
-    } else {
-        svg
-    };
-
-    let mut opt = resvg::usvg::Options::default();
-    opt.fontdb_mut().load_system_fonts();
-    let tree =
-        resvg::usvg::Tree::from_str(svg, &opt).map_err(|e| RenderError::SvgParse(e.to_string()))?;
-
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)
-        .ok_or_else(|| RenderError::Render("failed to create pixmap".to_string()))?;
-
-    if let Some(ref bg) = opts.background {
-        if let Some(color) = parse_color(bg) {
-            pixmap.fill(color);
-        }
-    }
-
-    let (source_x, source_y, source_w, source_h) = match opts.region {
-        Some(region) => {
-            validate_region(region, doc_w, doc_h)?;
-            (region.x, region.y, region.width, region.height)
-        }
-        None => (0.0, 0.0, doc_w, doc_h),
-    };
-    let sx = target_w as f32 / source_w as f32;
-    let sy = target_h as f32 / source_h as f32;
-    let transform = resvg::tiny_skia::Transform::from_row(
-        sx,
-        0.0,
-        0.0,
-        sy,
-        -(source_x as f32) * sx,
-        -(source_y as f32) * sy,
-    );
-
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-
-    pixmap
-        .encode_png()
-        .map_err(|e| RenderError::PngEncode(e.to_string()))
+    let ctx = RenderContext::new();
+    ctx.render_svg_to_png(svg, target_w, target_h, doc_w, doc_h, opts)
 }
 
 fn validate_region(
@@ -180,5 +358,49 @@ fn parse_color(s: &str) -> Option<resvg::tiny_skia::Color> {
         Some(resvg::tiny_skia::Color::from_rgba8(r, g, b, 255))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_context_matches_single_shot_and_emits_rgba() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40"><rect width="40" height="40" fill="#224466"/><circle cx="20" cy="20" r="10" fill="#ff8800" opacity="0.5"/></svg>"##;
+        let opts = RenderOptions::default();
+        let ctx = RenderContext::new();
+        let png1 = ctx
+            .render_svg_to_png(svg, 40, 40, 40.0, 40.0, &opts)
+            .unwrap();
+        let png2 = render_svg_string(svg, 40, 40, 40.0, 40.0, &opts).unwrap();
+        assert_eq!(png1, png2);
+
+        let rgba = ctx
+            .render_svg_to_rgba(svg, 40, 40, 40.0, 40.0, &opts)
+            .unwrap();
+        assert_eq!(rgba.len(), 40 * 40 * 4);
+        // Corner pixel should be #224466 opaque.
+        assert_eq!(&rgba[0..4], &[0x22, 0x44, 0x66, 0xff]);
+    }
+
+    #[test]
+    fn unpremultiply_recovers_straight_alpha() {
+        // 50% alpha pure red: premultiplied ~ (128, 0, 0, 128) -> straight ~ (255, 0, 0, 128)
+        let out = unpremultiply_rgba(&[128, 0, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+        assert_eq!(out, vec![255, 0, 0, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stamp_timestamp_badge_renders_cleanly() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120" width="200" height="120"><rect width="200" height="120" fill="#101828"/></svg>"##;
+        let badged = stamp_timestamp_badge(svg, 200.0, 120.0, "t=1.50s");
+        assert!(badged.contains("strok-filmstrip-badge"));
+        assert!(badged.contains("t=1.50s"));
+        let ctx = RenderContext::new();
+        let png = ctx
+            .render_svg_to_png(&badged, 200, 120, 200.0, 120.0, &RenderOptions::default())
+            .unwrap();
+        assert!(!png.is_empty());
     }
 }

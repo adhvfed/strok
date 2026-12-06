@@ -1,6 +1,5 @@
 ---
 source: strok-cli/src/mcp.rs
-assertion_line: 1255
 expression: catalog.to_string_pretty()
 ---
 [
@@ -153,9 +152,123 @@ expression: catalog.to_string_pretty()
         "scheme": {
           "type": "string",
           "description": "Colorscheme to resolve $tokens with (base palette if omitted, or 'default'/'base')."
+        },
+        "at": {
+          "type": "string",
+          "description": "Optional timestamp (e.g. '2.5s', '500ms') to evaluate an animated document at."
         }
       },
       "required": []
+    }
+  },
+  {
+    "name": "filmstrip",
+    "description": "Render N evenly-spaced timestamped frames of an animated .strok document into one inline contact-sheet PNG so you can visually review pacing, easing, and color transitions in a single glance.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Path to a .strok document on disk. Preferred over source: mutations write back to the file, imports resolve, and the document composes with watch and review notes."
+        },
+        "source": {
+          "type": "string",
+          "description": "The .strok document as DSL text. Pass either source or file, not both."
+        },
+        "frames": {
+          "type": "integer",
+          "description": "Number of frames to sample across the duration (default 8)."
+        },
+        "columns": {
+          "type": "integer",
+          "description": "Grid columns (default min(frames, 4))."
+        },
+        "width": {
+          "type": "integer",
+          "description": "Per-tile width in pixels (default capped at 420)."
+        },
+        "height": {
+          "type": "integer",
+          "description": "Per-tile height in pixels."
+        },
+        "duration": {
+          "type": "string",
+          "description": "Override duration (e.g. '6s', '500ms'); defaults to timeline duration."
+        },
+        "fps": {
+          "type": "number",
+          "description": "Override fps (defaults to timeline fps or 30)."
+        },
+        "bg": {
+          "type": "string",
+          "description": "Background color (e.g. #0d1117)."
+        },
+        "color": {
+          "type": "string",
+          "description": "Concrete color substituted for currentColor."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Override colorscheme (disables timeline scheme morph tracks when set)."
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "animate",
+    "description": "Render an animated .strok document to a video file (.mp4, .mov, .webm, or .gif) using parallel frame rasterization and ffmpeg. Returns JSON metadata about the rendered video.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file": {
+          "type": "string",
+          "description": "Path to a .strok document on disk. Preferred over source: mutations write back to the file, imports resolve, and the document composes with watch and review notes."
+        },
+        "source": {
+          "type": "string",
+          "description": "The .strok document as DSL text. Pass either source or file, not both."
+        },
+        "out": {
+          "type": "string",
+          "description": "Output video path (.mp4, .mov, .webm, or .gif)."
+        },
+        "duration": {
+          "type": "string",
+          "description": "Override duration (e.g. '6s'); defaults to timeline duration."
+        },
+        "fps": {
+          "type": "number",
+          "description": "Override fps (defaults to timeline fps or 30)."
+        },
+        "width": {
+          "type": "integer",
+          "description": "Output width in pixels."
+        },
+        "height": {
+          "type": "integer",
+          "description": "Output height in pixels."
+        },
+        "bg": {
+          "type": "string",
+          "description": "Background color (e.g. #0d1117)."
+        },
+        "color": {
+          "type": "string",
+          "description": "Concrete color substituted for currentColor."
+        },
+        "scheme": {
+          "type": "string",
+          "description": "Override colorscheme (disables timeline scheme morph tracks when set)."
+        },
+        "crf": {
+          "type": "integer",
+          "description": "Video quality factor (lower = higher quality; default 18 for mp4, 28 for webm)."
+        }
+      },
+      "required": [
+        "out"
+      ]
     }
   },
   {
