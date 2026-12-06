@@ -14,7 +14,7 @@ mod render;
 mod sheet;
 
 pub use diff::{
-    compare, decode_png, diff_png_bytes, encode_png, DiffError, DiffStats,
+    compare, decode_png, diff_png_bytes, encode_png, encode_rgba_png, DiffError, DiffStats,
     GOLDEN_FRACTION_TOLERANCE, GOLDEN_MEAN_TOLERANCE, PER_PIXEL_CHANGE_THRESHOLD,
 };
 pub use render::{

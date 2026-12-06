@@ -1,5 +1,6 @@
-//! Parallel multi-frame rendering, timestamped filmstrips, and video encoding
-//! (`mp4`, `webm`, `gif`, `mov`, or PNG sequence) for Strøk Motion.
+//! Parallel multi-frame rendering, multi-shot sequences with transitions & audio,
+//! timestamped filmstrips, and video encoding (`mp4`, `webm`, `gif`, `mov`, or
+//! PNG sequence) for Strøk Motion.
 
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,11 +8,11 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use strok_core::animate::{evaluate_source_at, TimeContext};
+use strok_core::animate::{evaluate_source_at, Sequence, TimeContext, Transition};
 use strok_core::{dsl_parse, resolve};
 use strok_render::{
-    contact_sheet, stamp_timestamp_badge, target_dimensions, RenderContext, RenderOptions,
-    SheetOptions, SheetTile,
+    contact_sheet, encode_rgba_png, stamp_timestamp_badge, target_dimensions, RenderContext,
+    RenderOptions, SheetOptions, SheetTile,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -25,6 +26,7 @@ pub struct AnimateOptions {
     pub scheme: Option<String>,
     pub crf: Option<u8>,
     pub workers: Option<usize>,
+    pub audio: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,44 +70,475 @@ impl VideoFormat {
     }
 }
 
-/// Resolve `(duration, fps, doc_w, doc_h)` from the document's `timeline` block
-/// and CLI overrides.
-pub fn resolve_timing(
-    source: &str,
-    file_path: Option<&Path>,
-    opts: &AnimateOptions,
-) -> Result<(f64, f64, f64, f64)> {
-    let base_scene = match file_path {
-        Some(p) => dsl_parse::parse_file_with_path(source, p),
-        None => dsl_parse::parse_file(source),
-    }
-    .context("failed to parse .strok document")?;
+/// Preloaded shot inside a compiled [`SequencePlan`].
+struct LoadedShot {
+    index: usize,
+    path: PathBuf,
+    source: String,
+    start: f64,
+    end: f64,
+    duration: f64,
+    transition_in: Transition,
+    scheme: Option<String>,
+}
 
-    let tl = base_scene.timeline.as_ref();
-    let duration = opts
-        .duration
-        .or_else(|| tl.map(|t| t.duration))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "animation duration is not set — add a `timeline duration=6s fps=30` block \
-                 to the .strok file or pass --duration (e.g. --duration 4s)"
-            )
-        })?;
-    if duration <= 0.0 || !duration.is_finite() {
-        bail!("animation duration must be greater than 0");
+/// Either a single animated `.strok` scene or a multi-shot `sequence` movie.
+enum RenderPlan<'a> {
+    Single {
+        source: &'a str,
+        file_path: Option<&'a Path>,
+        duration: f64,
+        fps: f64,
+        doc_w: f64,
+        doc_h: f64,
+        audio: Option<PathBuf>,
+    },
+    Sequence {
+        shots: Vec<LoadedShot>,
+        duration: f64,
+        fps: f64,
+        doc_w: f64,
+        doc_h: f64,
+        audio: Option<PathBuf>,
+    },
+}
+
+impl<'a> RenderPlan<'a> {
+    fn build(source: &'a str, file_path: Option<&'a Path>, opts: &AnimateOptions) -> Result<Self> {
+        let base_scene = match file_path {
+            Some(p) => dsl_parse::parse_file_with_path(source, p),
+            None => dsl_parse::parse_file(source),
+        }
+        .context("failed to parse .strok document")?;
+
+        if let Some(seq) = base_scene.sequence {
+            return Self::build_sequence(
+                seq,
+                file_path,
+                base_scene.document_size.w,
+                base_scene.document_size.h,
+                opts,
+            );
+        }
+
+        let tl = base_scene.timeline.as_ref();
+        let duration = opts
+            .duration
+            .or_else(|| tl.map(|t| t.duration))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "animation duration is not set — add a `timeline duration=6s fps=30` block \
+                     to the .strok file or pass --duration (e.g. --duration 4s)"
+                )
+            })?;
+        if duration <= 0.0 || !duration.is_finite() {
+            bail!("animation duration must be greater than 0");
+        }
+
+        let fps = opts.fps.or_else(|| tl.map(|t| t.fps)).unwrap_or(30.0);
+        if fps <= 0.0 || !fps.is_finite() {
+            bail!("animation fps must be greater than 0");
+        }
+
+        Ok(Self::Single {
+            source,
+            file_path,
+            duration,
+            fps,
+            doc_w: base_scene.document_size.w,
+            doc_h: base_scene.document_size.h,
+            audio: opts.audio.clone(),
+        })
     }
 
-    let fps = opts.fps.or_else(|| tl.map(|t| t.fps)).unwrap_or(30.0);
-    if fps <= 0.0 || !fps.is_finite() {
-        bail!("animation fps must be greater than 0");
+    fn build_sequence(
+        seq: Sequence,
+        file_path: Option<&Path>,
+        doc_w: f64,
+        doc_h: f64,
+        opts: &AnimateOptions,
+    ) -> Result<Self> {
+        let base_dir = file_path
+            .and_then(|p| p.parent())
+            .unwrap_or_else(|| Path::new("."));
+
+        let fps = opts.fps.unwrap_or(seq.fps);
+        if fps <= 0.0 || !fps.is_finite() {
+            bail!("sequence fps must be greater than 0");
+        }
+
+        let mut shots: Vec<LoadedShot> = Vec::with_capacity(seq.shots.len());
+        let mut cursor = 0.0_f64;
+
+        for (idx, shot) in seq.shots.into_iter().enumerate() {
+            let shot_path = base_dir.join(&shot.path);
+            let shot_source = std::fs::read_to_string(&shot_path).with_context(|| {
+                format!(
+                    "sequence shot {} failed to read '{}'",
+                    idx + 1,
+                    shot_path.display()
+                )
+            })?;
+            let parsed_shot = dsl_parse::parse_file_with_path(&shot_source, &shot_path)
+                .with_context(|| {
+                    format!(
+                        "sequence shot {} failed to parse '{}'",
+                        idx + 1,
+                        shot_path.display()
+                    )
+                })?;
+
+            let duration = shot
+                .duration
+                .or_else(|| parsed_shot.timeline.as_ref().map(|tl| tl.duration))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "shot {} ('{}') has no duration — set `duration=...` on the shot or add a `timeline` block inside it",
+                        idx + 1,
+                        shot.path
+                    )
+                })?;
+
+            let start = if idx == 0 {
+                0.0
+            } else {
+                let prev_dur = shots[idx - 1].duration;
+                let overlap = shot
+                    .transition
+                    .overlap_secs()
+                    .min(prev_dur * 0.5)
+                    .min(duration * 0.5);
+                (cursor - overlap).max(0.0)
+            };
+            let end = start + duration;
+            cursor = end;
+
+            shots.push(LoadedShot {
+                index: idx,
+                path: shot_path,
+                source: shot_source,
+                start,
+                end,
+                duration,
+                transition_in: shot.transition,
+                scheme: shot.scheme,
+            });
+        }
+
+        let total_duration = opts.duration.unwrap_or(cursor);
+        if total_duration <= 0.0 || !total_duration.is_finite() {
+            bail!("sequence total duration must be greater than 0");
+        }
+
+        let audio = opts
+            .audio
+            .clone()
+            .or_else(|| seq.audio.as_ref().map(|rel| base_dir.join(rel)));
+
+        Ok(Self::Sequence {
+            shots,
+            duration: total_duration,
+            fps,
+            doc_w,
+            doc_h,
+            audio,
+        })
     }
 
-    Ok((
-        duration,
-        fps,
-        base_scene.document_size.w,
-        base_scene.document_size.h,
-    ))
+    fn duration(&self) -> f64 {
+        match self {
+            Self::Single { duration, .. } | Self::Sequence { duration, .. } => *duration,
+        }
+    }
+
+    fn fps(&self) -> f64 {
+        match self {
+            Self::Single { fps, .. } | Self::Sequence { fps, .. } => *fps,
+        }
+    }
+
+    fn doc_size(&self) -> (f64, f64) {
+        match self {
+            Self::Single { doc_w, doc_h, .. } | Self::Sequence { doc_w, doc_h, .. } => {
+                (*doc_w, *doc_h)
+            }
+        }
+    }
+
+    fn audio(&self) -> Option<&Path> {
+        match self {
+            Self::Single { audio, .. } | Self::Sequence { audio, .. } => audio.as_deref(),
+        }
+    }
+
+    /// Render a single frame at global timestamp `t` to straight-alpha RGBA8
+    /// plus a concise badge label (e.g. `t=1.50s` or `S2 1.50s`).
+    fn render_rgba_at(
+        &self,
+        ctx: &RenderContext,
+        t: f64,
+        w: u32,
+        h: u32,
+        render_opts: &RenderOptions,
+        scheme_override: Option<&str>,
+    ) -> Result<(Vec<u8>, String)> {
+        match self {
+            Self::Single {
+                source,
+                file_path,
+                duration,
+                fps,
+                ..
+            } => {
+                let tc = TimeContext::at_seconds(t, *duration, *fps);
+                let (svg, dw, dh) = render_frame_svg(source, *file_path, tc, scheme_override)?;
+                let rgba = ctx.render_svg_to_rgba(&svg, w, h, dw, dh, render_opts)?;
+                Ok((rgba, format!("t={:.2}s", t)))
+            }
+            Self::Sequence { shots, fps, .. } => {
+                render_sequence_rgba(ctx, shots, t, *fps, w, h, render_opts, scheme_override)
+            }
+        }
+    }
+
+    /// Render a single frame at global timestamp `t` to PNG bytes (used by
+    /// `strok render --at` on sequence files and by `--filmstrip`).
+    #[allow(clippy::too_many_arguments)]
+    fn render_png_at(
+        &self,
+        ctx: &RenderContext,
+        t: f64,
+        w: u32,
+        h: u32,
+        render_opts: &RenderOptions,
+        scheme_override: Option<&str>,
+        with_badge: bool,
+    ) -> Result<(Vec<u8>, String)> {
+        match self {
+            Self::Single {
+                source,
+                file_path,
+                duration,
+                fps,
+                ..
+            } => {
+                let tc = TimeContext::at_seconds(t, *duration, *fps);
+                let (svg, dw, dh) = render_frame_svg(source, *file_path, tc, scheme_override)?;
+                let label = format!("t={:.2}s", t);
+                let final_svg = if with_badge {
+                    stamp_timestamp_badge(&svg, dw, dh, &label)
+                } else {
+                    svg
+                };
+                let png = ctx.render_svg_to_png(&final_svg, w, h, dw, dh, render_opts)?;
+                Ok((png, label))
+            }
+            Self::Sequence { .. } => {
+                let (mut rgba, label) =
+                    self.render_rgba_at(ctx, t, w, h, render_opts, scheme_override)?;
+                if with_badge {
+                    composite_badge_overlay(ctx, &mut rgba, w, h, &label)?;
+                }
+                let png = encode_rgba_png(w, h, rgba).context("failed to encode PNG frame")?;
+                Ok((png, label))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sequence_rgba(
+    ctx: &RenderContext,
+    shots: &[LoadedShot],
+    t: f64,
+    fps: f64,
+    w: u32,
+    h: u32,
+    render_opts: &RenderOptions,
+    scheme_override: Option<&str>,
+) -> Result<(Vec<u8>, String)> {
+    let clamped_t = t.max(0.0);
+    // Find shots overlapping `clamped_t`.
+    let mut active: Vec<&LoadedShot> = shots
+        .iter()
+        .filter(|s| clamped_t >= s.start && clamped_t < s.end)
+        .collect();
+    if active.is_empty() {
+        if let Some(last) = shots.last() {
+            active.push(last);
+        } else {
+            bail!("sequence has no shots");
+        }
+    }
+
+    let render_shot = |shot: &LoadedShot| -> Result<Vec<u8>> {
+        let local_t = (clamped_t - shot.start).clamp(0.0, shot.duration);
+        let tc = TimeContext::at_seconds(local_t, shot.duration, fps);
+        let sc = scheme_override.or(shot.scheme.as_deref());
+        let (svg, dw, dh) = render_frame_svg(&shot.source, Some(&shot.path), tc, sc)?;
+        ctx.render_svg_to_rgba(&svg, w, h, dw, dh, render_opts)
+            .with_context(|| format!("failed to rasterize shot {}", shot.index + 1))
+    };
+
+    if active.len() >= 2 {
+        let a = active[0];
+        let b = active[1];
+        let rgba_a = render_shot(a)?;
+        let rgba_b = render_shot(b)?;
+        let span = (a.end - b.start).max(1e-6);
+        let raw_u = ((clamped_t - b.start) / span).clamp(0.0, 1.0);
+        let u = raw_u * raw_u * (3.0 - 2.0 * raw_u);
+        let blended = match &b.transition_in {
+            Transition::Crossfade { .. } => blend_crossfade(&rgba_a, &rgba_b, u),
+            Transition::WipeLeft { .. } => blend_wipe(&rgba_a, &rgba_b, w, u, true),
+            Transition::WipeRight { .. } => blend_wipe(&rgba_a, &rgba_b, w, u, false),
+            _ => rgba_b,
+        };
+        let label = format!("S{} {:.2}s", b.index + 1, clamped_t);
+        return Ok((blended, label));
+    }
+
+    let shot = active[0];
+    let mut rgba = render_shot(shot)?;
+
+    // Apply Fade-in on head of this shot if it enters with `Transition::Fade`.
+    if let Transition::Fade { duration, color } = &shot.transition_in {
+        let half = if shot.index == 0 {
+            *duration
+        } else {
+            *duration * 0.5
+        };
+        let into = clamped_t - shot.start;
+        if half > 0.0 && into < half {
+            let u = (into / half).clamp(0.0, 1.0);
+            let smooth = u * u * (3.0 - 2.0 * u);
+            let (fr, fg, fb) = parse_hex_rgb(color);
+            apply_fade_color(&mut rgba, fr, fg, fb, 1.0 - smooth);
+        }
+    }
+
+    // Apply Fade-out on tail of this shot if the NEXT shot enters with `Transition::Fade`.
+    if let Some(next_shot) = shots.get(shot.index + 1) {
+        if let Transition::Fade { duration, color } = &next_shot.transition_in {
+            let half = *duration * 0.5;
+            let remaining = shot.end - clamped_t;
+            if half > 0.0 && remaining < half {
+                let u = (1.0 - remaining / half).clamp(0.0, 1.0);
+                let smooth = u * u * (3.0 - 2.0 * u);
+                let (fr, fg, fb) = parse_hex_rgb(color);
+                apply_fade_color(&mut rgba, fr, fg, fb, smooth);
+            }
+        }
+    }
+
+    let label = format!("S{} {:.2}s", shot.index + 1, clamped_t);
+    Ok((rgba, label))
+}
+
+fn composite_badge_overlay(
+    ctx: &RenderContext,
+    base_rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    label: &str,
+) -> Result<()> {
+    let empty_svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\"></svg>"
+    );
+    let badge_svg = stamp_timestamp_badge(&empty_svg, w as f64, h as f64, label);
+    let overlay = ctx.render_svg_to_rgba(
+        &badge_svg,
+        w,
+        h,
+        w as f64,
+        h as f64,
+        &RenderOptions::default(),
+    )?;
+    for (dst, src) in base_rgba
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(overlay.as_chunks::<4>().0.iter())
+    {
+        let sa = src[3] as u32;
+        if sa == 0 {
+            continue;
+        }
+        if sa == 255 {
+            *dst = *src;
+        } else {
+            let inv = 255 - sa;
+            dst[0] = ((src[0] as u32 * sa + dst[0] as u32 * inv + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * sa + dst[1] as u32 * inv + 127) / 255) as u8;
+            dst[2] = ((src[2] as u32 * sa + dst[2] as u32 * inv + 127) / 255) as u8;
+            dst[3] = (sa + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+        }
+    }
+    Ok(())
+}
+
+fn blend_crossfade(a: &[u8], b: &[u8], u: f64) -> Vec<u8> {
+    let w_b = (u.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let w_a = 256 - w_b;
+    let mut out = Vec::with_capacity(a.len());
+    for (&pa, &pb) in a.iter().zip(b.iter()) {
+        out.push(((pa as u32 * w_a + pb as u32 * w_b + 128) >> 8) as u8);
+    }
+    out
+}
+
+fn blend_wipe(a: &[u8], b: &[u8], width: u32, u: f64, left_to_right: bool) -> Vec<u8> {
+    let w = width.max(1) as f64;
+    let feather = (w * 0.04).max(2.0);
+    let edge = if left_to_right {
+        u * (w + feather * 2.0) - feather
+    } else {
+        (1.0 - u) * (w + feather * 2.0) - feather
+    };
+    let mut out = Vec::with_capacity(a.len());
+    let row_bytes = width as usize * 4;
+    for (row_a, row_b) in a.chunks_exact(row_bytes).zip(b.chunks_exact(row_bytes)) {
+        for x in 0..(width as usize) {
+            let xf = x as f64;
+            let raw_t = if left_to_right {
+                (edge - xf) / feather + 0.5
+            } else {
+                (xf - edge) / feather + 0.5
+            };
+            let t = raw_t.clamp(0.0, 1.0);
+            let wb = (t * 256.0).round() as u32;
+            let wa = 256 - wb;
+            let off = x * 4;
+            for c in 0..4 {
+                out.push(
+                    ((row_a[off + c] as u32 * wa + row_b[off + c] as u32 * wb + 128) >> 8) as u8,
+                );
+            }
+        }
+    }
+    out
+}
+
+fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
+    let s = hex.trim_start_matches('#');
+    if s.len() >= 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
+        let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
+        let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
+        (r, g, b)
+    } else {
+        (0, 0, 0)
+    }
+}
+
+fn apply_fade_color(rgba: &mut [u8], fr: u8, fg: u8, fb: u8, amount: f64) {
+    let wf = (amount.clamp(0.0, 1.0) * 256.0).round() as u32;
+    let wi = 256 - wf;
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = ((px[0] as u32 * wi + fr as u32 * wf + 128) >> 8) as u8;
+        px[1] = ((px[1] as u32 * wi + fg as u32 * wf + 128) >> 8) as u8;
+        px[2] = ((px[2] as u32 * wi + fb as u32 * wf + 128) >> 8) as u8;
+    }
 }
 
 fn worker_count(requested: Option<usize>) -> usize {
@@ -132,6 +565,29 @@ fn render_frame_svg(
     Ok((svg, w, h))
 }
 
+/// Render a single frame of a `sequence` movie at timestamp `t` seconds to PNG.
+pub fn render_sequence_frame_at(
+    source: &str,
+    file_path: Option<&Path>,
+    t: f64,
+    opts: &AnimateOptions,
+) -> Result<Vec<u8>> {
+    let plan = RenderPlan::build(source, file_path, opts)?;
+    let (doc_w, doc_h) = plan.doc_size();
+    let (w, h) = target_dimensions(doc_w, doc_h, opts.width, opts.height);
+    let render_opts = RenderOptions {
+        width: Some(w),
+        height: Some(h),
+        background: opts.background.clone(),
+        color: opts.color.clone(),
+        region: None,
+    };
+    let ctx = RenderContext::new();
+    let (png, _) =
+        plan.render_png_at(&ctx, t, w, h, &render_opts, opts.scheme.as_deref(), false)?;
+    Ok(png)
+}
+
 /// Render `frame_count` evenly-spaced timestamps across `0..=duration` with
 /// top-left timestamp badges and composite them into a single contact-sheet PNG.
 pub fn render_filmstrip_png(
@@ -141,10 +597,12 @@ pub fn render_filmstrip_png(
     frame_count: usize,
     columns: Option<u32>,
 ) -> Result<(Vec<u8>, f64, u32, u32)> {
-    let (duration, fps, doc_w, doc_h) = resolve_timing(source, file_path, opts)?;
+    let plan = RenderPlan::build(source, file_path, opts)?;
+    let duration = plan.duration();
+    let (doc_w, doc_h) = plan.doc_size();
     let n = frame_count.max(1);
 
-    // Default tile width caps at 420px so an 8-frame strip stays fast and
+    // Default tile width caps at 420px so an 8–12 frame strip stays fast and
     // legible in multimodal agent review without producing huge PNGs.
     let default_w = if opts.width.is_none() && opts.height.is_none() {
         Some((doc_w.round().max(1.0) as u32).min(420))
@@ -174,7 +632,6 @@ pub fn render_filmstrip_png(
     let mut tiles: Vec<Option<SheetTile>> = (0..n).map(|_| None).collect();
     let scheme = opts.scheme.as_deref();
 
-    // Render tiles in parallel chunks.
     let chunk_size = n.div_ceil(workers);
     let results: Result<Vec<(usize, SheetTile)>> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -182,17 +639,13 @@ pub fn render_filmstrip_png(
             let base_idx = chunk_idx * chunk_size;
             let ctx_ref = &ctx;
             let opts_ref = &render_opts;
+            let plan_ref = &plan;
             handles.push(scope.spawn(move || -> Result<Vec<(usize, SheetTile)>> {
                 let mut local = Vec::with_capacity(chunk.len());
                 for (offset, &t) in chunk.iter().enumerate() {
                     let idx = base_idx + offset;
-                    let tc = TimeContext::at_seconds(t, duration, fps);
-                    let (svg, dw, dh) = render_frame_svg(source, file_path, tc, scheme)?;
-                    let label = format!("t={:.2}s", t);
-                    let badged = stamp_timestamp_badge(&svg, dw, dh, &label);
-                    let png = ctx_ref
-                        .render_svg_to_png(&badged, tile_w, tile_h, dw, dh, opts_ref)
-                        .with_context(|| format!("failed to rasterize filmstrip frame {idx}"))?;
+                    let (png, label) = plan_ref
+                        .render_png_at(ctx_ref, t, tile_w, tile_h, opts_ref, scheme, true)?;
                     local.push((idx, SheetTile { name: label, png }));
                 }
                 Ok(local)
@@ -235,7 +688,10 @@ pub fn render_frames_dir(
     out_dir: &Path,
 ) -> Result<VideoReport> {
     let started = Instant::now();
-    let (duration, fps, doc_w, doc_h) = resolve_timing(source, file_path, opts)?;
+    let plan = RenderPlan::build(source, file_path, opts)?;
+    let duration = plan.duration();
+    let fps = plan.fps();
+    let (doc_w, doc_h) = plan.doc_size();
     let (w, h) = target_dimensions(doc_w, doc_h, opts.width, opts.height);
     let total_frames = (duration * fps).round().max(1.0) as u32;
 
@@ -261,13 +717,12 @@ pub fn render_frames_dir(
         for chunk in indices.chunks(chunk_size) {
             let ctx_ref = &ctx;
             let opts_ref = &render_opts;
+            let plan_ref = &plan;
             handles.push(scope.spawn(move || -> Result<()> {
                 for &frame_idx in chunk {
-                    let tc = TimeContext::at_frame(frame_idx, duration, fps);
-                    let (svg, dw, dh) = render_frame_svg(source, file_path, tc, scheme)?;
-                    let png = ctx_ref
-                        .render_svg_to_png(&svg, w, h, dw, dh, opts_ref)
-                        .with_context(|| format!("failed to render frame {frame_idx}"))?;
+                    let t = frame_idx as f64 / fps;
+                    let (png, _) =
+                        plan_ref.render_png_at(ctx_ref, t, w, h, opts_ref, scheme, false)?;
                     let frame_path = out_dir.join(format!("frame_{:04}.png", frame_idx));
                     std::fs::write(&frame_path, &png)
                         .with_context(|| format!("failed to write '{}'", frame_path.display()))?;
@@ -294,7 +749,8 @@ pub fn render_frames_dir(
 }
 
 /// Render every frame in parallel batches and pipe raw straight-alpha RGBA
-/// directly into `ffmpeg` to produce `.mp4`, `.mov`, `.webm`, or `.gif`.
+/// directly into `ffmpeg` to produce `.mp4`, `.mov`, `.webm`, or `.gif`
+/// (with optional muxed audio track).
 pub fn render_video(
     source: &str,
     file_path: Option<&Path>,
@@ -303,7 +759,10 @@ pub fn render_video(
 ) -> Result<VideoReport> {
     let started = Instant::now();
     let format = VideoFormat::from_path(out_path)?;
-    let (duration, fps, doc_w, doc_h) = resolve_timing(source, file_path, opts)?;
+    let plan = RenderPlan::build(source, file_path, opts)?;
+    let duration = plan.duration();
+    let fps = plan.fps();
+    let (doc_w, doc_h) = plan.doc_size();
     let (mut w, mut h) = target_dimensions(doc_w, doc_h, opts.width, opts.height);
 
     // H.264 with yuv420p requires even width and height.
@@ -326,6 +785,13 @@ pub fn render_video(
         }
     }
 
+    let audio_path = plan.audio().filter(|_| !matches!(format, VideoFormat::Gif));
+    if let Some(ap) = audio_path {
+        if !ap.exists() {
+            bail!("audio file '{}' not found", ap.display());
+        }
+    }
+
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
         "-y",
@@ -343,8 +809,11 @@ pub fn render_video(
         &format!("{fps}"),
         "-i",
         "pipe:0",
-        "-an",
     ]);
+
+    if let Some(ap) = audio_path {
+        cmd.arg("-i").arg(ap);
+    }
 
     match format {
         VideoFormat::Mp4 => {
@@ -361,6 +830,11 @@ pub fn render_video(
                 "-movflags",
                 "+faststart",
             ]);
+            if audio_path.is_some() {
+                cmd.args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
+            } else {
+                cmd.arg("-an");
+            }
         }
         VideoFormat::Webm => {
             let crf = opts.crf.unwrap_or(28).to_string();
@@ -374,9 +848,15 @@ pub fn render_video(
                 "-b:v",
                 "0",
             ]);
+            if audio_path.is_some() {
+                cmd.args(["-c:a", "libopus", "-b:a", "160k", "-shortest"]);
+            } else {
+                cmd.arg("-an");
+            }
         }
         VideoFormat::Gif => {
             cmd.args([
+                "-an",
                 "-vf",
                 "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
                 "-loop",
@@ -433,14 +913,13 @@ pub fn render_video(
             for chunk in frame_indices.chunks(chunk_size) {
                 let ctx_ref = &ctx;
                 let opts_ref = &render_opts;
+                let plan_ref = &plan;
                 handles.push(scope.spawn(move || -> Result<Vec<(u32, Vec<u8>)>> {
                     let mut local = Vec::with_capacity(chunk.len());
                     for &frame_idx in chunk {
-                        let tc = TimeContext::at_frame(frame_idx, duration, fps);
-                        let (svg, dw, dh) = render_frame_svg(source, file_path, tc, scheme)?;
-                        let rgba = ctx_ref
-                            .render_svg_to_rgba(&svg, w, h, dw, dh, opts_ref)
-                            .with_context(|| format!("failed to render frame {frame_idx}"))?;
+                        let t = frame_idx as f64 / fps;
+                        let (rgba, _) =
+                            plan_ref.render_rgba_at(ctx_ref, t, w, h, opts_ref, scheme)?;
                         local.push((frame_idx, rgba));
                     }
                     Ok(local)

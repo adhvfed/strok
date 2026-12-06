@@ -264,6 +264,10 @@ expression: catalog.to_string_pretty()
         "crf": {
           "type": "integer",
           "description": "Video quality factor (lower = higher quality; default 18 for mp4, 28 for webm)."
+        },
+        "audio": {
+          "type": "string",
+          "description": "Optional audio track path (.wav, .mp3, .m4a, .aac) to mux into the video."
         }
       },
       "required": [

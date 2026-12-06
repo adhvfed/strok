@@ -70,6 +70,13 @@ pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, DiffError> {
     Ok(buf.into_inner())
 }
 
+/// Encode a raw straight-alpha RGBA8 buffer (`w * h * 4` bytes) as PNG bytes.
+pub fn encode_rgba_png(w: u32, h: u32, rgba: Vec<u8>) -> Result<Vec<u8>, DiffError> {
+    let img = RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| DiffError::Encode(format!("invalid RGBA buffer dimensions {w}x{h}")))?;
+    encode_png(&img)
+}
+
 /// Compare two equally-sized RGBA images, returning perceptual stats and a
 /// visible diff image (red where pixels changed materially; the unchanged
 /// background dimmed so changes stand out). This is the exact computation the

@@ -125,6 +125,277 @@ pub enum TrackKind {
         from: AnimValue,
         to: AnimValue,
     },
+    /// Animate the virtual camera (`view`, `zoom`, or `pan`), emitted as SVG `viewBox`.
+    Camera {
+        prop: CameraProp,
+        from: CameraValue,
+        to: CameraValue,
+    },
+}
+
+/// Active camera framing in document coordinates (emitted as SVG `viewBox`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraView {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Animatable camera channels inside a `timeline`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CameraProp {
+    /// Explicit viewBox rectangle `x,y,w,h`.
+    View,
+    /// Zoom factor centered on the canvas (`1` = full frame, `2` = 2× zoom-in).
+    Zoom,
+    /// Pan offset `dx,dy` in document coordinates (composes with `zoom`).
+    Pan,
+}
+
+impl CameraProp {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "view" | "viewbox" => Ok(Self::View),
+            "zoom" => Ok(Self::Zoom),
+            "pan" => Ok(Self::Pan),
+            _ => Err(StrokError::ParseError(format!(
+                "unknown camera property '{}' (expected: view, zoom, pan)",
+                s
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for CameraProp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::View => "view",
+            Self::Zoom => "zoom",
+            Self::Pan => "pan",
+        };
+        write!(f, "{name}")
+    }
+}
+
+/// Endpoint value for a [`TrackKind::Camera`] track.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CameraValue {
+    Rect(f64, f64, f64, f64),
+    Scalar(f64),
+    Pair(f64, f64),
+}
+
+impl CameraValue {
+    pub fn parse_for(prop: CameraProp, raw: &str) -> Result<Self> {
+        match prop {
+            CameraProp::View => {
+                let parts: Vec<&str> = raw.split(',').collect();
+                if parts.len() != 4 {
+                    return Err(StrokError::ParseError(format!(
+                        "camera view expects x,y,w,h, got '{}'",
+                        raw
+                    )));
+                }
+                let parse_f = |s: &str| {
+                    s.trim()
+                        .parse::<f64>()
+                        .map_err(|_| StrokError::ParseError(format!("invalid number in '{}'", raw)))
+                };
+                Ok(Self::Rect(
+                    parse_f(parts[0])?,
+                    parse_f(parts[1])?,
+                    parse_f(parts[2])?,
+                    parse_f(parts[3])?,
+                ))
+            }
+            CameraProp::Zoom => {
+                let z: f64 = raw.parse().map_err(|_| {
+                    StrokError::ParseError(format!("invalid camera zoom '{}'", raw))
+                })?;
+                if z <= 0.0 || !z.is_finite() {
+                    return Err(StrokError::ParseError(
+                        "camera zoom must be greater than 0".to_string(),
+                    ));
+                }
+                Ok(Self::Scalar(z))
+            }
+            CameraProp::Pan => {
+                let (dx, dy) = parse_pair(raw, ',')?;
+                Ok(Self::Pair(dx, dy))
+            }
+        }
+    }
+
+    pub fn format_for(&self) -> String {
+        match self {
+            Self::Rect(x, y, w, h) => format!(
+                "{},{},{},{}",
+                fmt_num(*x),
+                fmt_num(*y),
+                fmt_num(*w),
+                fmt_num(*h)
+            ),
+            Self::Scalar(v) => fmt_num(*v),
+            Self::Pair(x, y) => format!("{},{}", fmt_num(*x), fmt_num(*y)),
+        }
+    }
+
+    fn lerp(&self, other: &Self, u: f64) -> Self {
+        match (self, other) {
+            (Self::Rect(x1, y1, w1, h1), Self::Rect(x2, y2, w2, h2)) => Self::Rect(
+                x1 + (x2 - x1) * u,
+                y1 + (y2 - y1) * u,
+                w1 + (w2 - w1) * u,
+                h1 + (h2 - h1) * u,
+            ),
+            (Self::Scalar(a), Self::Scalar(b)) => Self::Scalar(a + (b - a) * u),
+            (Self::Pair(ax, ay), Self::Pair(bx, by)) => {
+                Self::Pair(ax + (bx - ax) * u, ay + (by - ay) * u)
+            }
+            _ => {
+                if u < 0.5 {
+                    self.clone()
+                } else {
+                    other.clone()
+                }
+            }
+        }
+    }
+}
+
+/// Top-level multi-shot movie `sequence` block stored on a [`Scene`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sequence {
+    pub fps: f64,
+    pub audio: Option<String>,
+    pub shots: Vec<Shot>,
+}
+
+/// One shot inside a [`Sequence`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Shot {
+    pub path: String,
+    pub duration: Option<f64>,
+    pub transition: Transition,
+    pub scheme: Option<String>,
+}
+
+/// Transition entering a [`Shot`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Transition {
+    #[default]
+    Cut,
+    Fade {
+        duration: f64,
+        color: String,
+    },
+    Crossfade {
+        duration: f64,
+    },
+    WipeLeft {
+        duration: f64,
+    },
+    WipeRight {
+        duration: f64,
+    },
+}
+
+impl Transition {
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw == "cut" {
+            return Ok(Self::Cut);
+        }
+        let (kind, args): (&str, Vec<&str>) = if let Some(open) = raw.find('(') {
+            if !raw.ends_with(')') {
+                return Err(StrokError::ParseError(format!(
+                    "unclosed '(' in transition '{}'",
+                    raw
+                )));
+            }
+            let k = raw[..open].trim();
+            let inner = raw[open + 1..raw.len() - 1].trim();
+            let a = if inner.is_empty() {
+                Vec::new()
+            } else {
+                inner.split(',').map(str::trim).collect()
+            };
+            (k, a)
+        } else {
+            let mut parts = raw.split(':');
+            let k = parts.next().unwrap_or("");
+            (k, parts.collect())
+        };
+        let dur_str = args.first().copied().ok_or_else(|| {
+            StrokError::ParseError(format!(
+                "transition '{}' needs a duration (e.g. fade(0.8s), crossfade(0.8s), fade:0.8s)",
+                raw
+            ))
+        })?;
+        let duration = parse_time_secs(dur_str)?;
+        if duration <= 0.0 {
+            return Err(StrokError::ParseError(
+                "transition duration must be greater than 0".to_string(),
+            ));
+        }
+        match kind {
+            "fade" => {
+                let color = match args.get(1).copied() {
+                    Some(c) => match Color::parse(c)? {
+                        Color::Hex(h) => h,
+                        _ => {
+                            return Err(StrokError::ParseError(format!(
+                                "fade transition color '{}' must be a hex color",
+                                c
+                            )))
+                        }
+                    },
+                    None => "#000000".to_string(),
+                };
+                Ok(Self::Fade { duration, color })
+            }
+            "crossfade" | "dissolve" => Ok(Self::Crossfade { duration }),
+            "wipe-left" => Ok(Self::WipeLeft { duration }),
+            "wipe-right" => Ok(Self::WipeRight { duration }),
+            _ => Err(StrokError::ParseError(format!(
+                "unknown transition '{}' (expected: cut, fade:<dur>[:#hex], crossfade:<dur>, wipe-left:<dur>, wipe-right:<dur>)",
+                raw
+            ))),
+        }
+    }
+
+    pub fn overlap_secs(&self) -> f64 {
+        match self {
+            Self::Crossfade { duration }
+            | Self::WipeLeft { duration }
+            | Self::WipeRight { duration } => *duration,
+            Self::Cut | Self::Fade { .. } => 0.0,
+        }
+    }
+}
+
+impl fmt::Display for Transition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cut => write!(f, "cut"),
+            Self::Fade { duration, color } => {
+                if color == "#000000" {
+                    write!(f, "fade:{}", format_time_secs(*duration))
+                } else {
+                    write!(f, "fade:{}:{}", format_time_secs(*duration), color)
+                }
+            }
+            Self::Crossfade { duration } => {
+                write!(f, "crossfade:{}", format_time_secs(*duration))
+            }
+            Self::WipeLeft { duration } => {
+                write!(f, "wipe-left:{}", format_time_secs(*duration))
+            }
+            Self::WipeRight { duration } => {
+                write!(f, "wipe-right:{}", format_time_secs(*duration))
+            }
+        }
+    }
 }
 
 /// Animatable properties on placed nodes / groups / frames.
@@ -505,6 +776,7 @@ pub fn apply_timeline_and_scheme(scene: &Scene, t: f64, scheme: Option<&str>) ->
     let mut scheme_tracks: Vec<&Track> = Vec::new();
     let mut token_tracks: BTreeMap<&str, Vec<&Track>> = BTreeMap::new();
     let mut node_tracks: BTreeMap<(&str, AnimProp), Vec<&Track>> = BTreeMap::new();
+    let mut camera_tracks: BTreeMap<CameraProp, Vec<&Track>> = BTreeMap::new();
 
     for track in &timeline.tracks {
         match &track.kind {
@@ -521,6 +793,9 @@ pub fn apply_timeline_and_scheme(scene: &Scene, t: f64, scheme: Option<&str>) ->
                     .entry((target.as_str(), *prop))
                     .or_default()
                     .push(track);
+            }
+            TrackKind::Camera { prop, .. } => {
+                camera_tracks.entry(*prop).or_default().push(track);
             }
         }
     }
@@ -568,6 +843,46 @@ pub fn apply_timeline_and_scheme(scene: &Scene, t: f64, scheme: Option<&str>) ->
         }
     }
 
+    // Apply virtual camera tracks (`view`, `zoom`, `pan`).
+    if !camera_tracks.is_empty() {
+        let doc_w = out.document_size.w;
+        let doc_h = out.document_size.h;
+        let mut cam = CameraView {
+            x: 0.0,
+            y: 0.0,
+            w: doc_w,
+            h: doc_h,
+        };
+        if let Some(tracks) = camera_tracks.get(&CameraProp::View) {
+            if let Some(CameraValue::Rect(x, y, w, h)) = evaluate_camera_tracks(tracks, t) {
+                cam = CameraView {
+                    x,
+                    y,
+                    w: w.max(1e-3),
+                    h: h.max(1e-3),
+                };
+            }
+        }
+        if let Some(tracks) = camera_tracks.get(&CameraProp::Zoom) {
+            if let Some(CameraValue::Scalar(z)) = evaluate_camera_tracks(tracks, t) {
+                let safe_z = z.max(1e-3);
+                let cx = cam.x + cam.w * 0.5;
+                let cy = cam.y + cam.h * 0.5;
+                cam.w /= safe_z;
+                cam.h /= safe_z;
+                cam.x = cx - cam.w * 0.5;
+                cam.y = cy - cam.h * 0.5;
+            }
+        }
+        if let Some(tracks) = camera_tracks.get(&CameraProp::Pan) {
+            if let Some(CameraValue::Pair(dx, dy)) = evaluate_camera_tracks(tracks, t) {
+                cam.x += dx;
+                cam.y += dy;
+            }
+        }
+        out.camera = Some(cam);
+    }
+
     let final_scheme =
         if !token_tracks.is_empty() || (scheme.is_none() && !scheme_tracks.is_empty()) {
             None
@@ -575,6 +890,21 @@ pub fn apply_timeline_and_scheme(scene: &Scene, t: f64, scheme: Option<&str>) ->
             active_scheme
         };
     resolve::apply_scheme(&out, final_scheme)
+}
+
+fn evaluate_camera_tracks(tracks: &[&Track], t: f64) -> Option<CameraValue> {
+    let mut chosen: Option<&Track> = None;
+    for &track in tracks {
+        if t >= track.start {
+            chosen = Some(track);
+        }
+    }
+    let track = chosen.or_else(|| tracks.first().copied())?;
+    let TrackKind::Camera { from, to, .. } = &track.kind else {
+        return None;
+    };
+    let u = track_progress(track, t);
+    Some(from.lerp(to, u))
 }
 
 fn validate_scheme_ref(scene: &Scene, name: &str) -> Result<()> {
@@ -1215,5 +1545,56 @@ timeline duration=4s fps=30
         assert!(svg1.contains("#ffffff") && svg1.contains("#ff8800"));
         assert!(!svg_mid.contains("#000000") && !svg_mid.contains("#ffffff"));
         assert!(!svg_mid.contains("$sky-top"));
+    }
+
+    #[test]
+    fn camera_and_sequence_parse_evaluate_and_roundtrip() {
+        let cam_src = r#"documentsize 640x360
+
+shape box template=rectangle
+  fill #38bdf8
+
+place b shape=box at=100,80 size=120x80
+
+timeline duration=4s fps=30
+  0s..2s camera zoom 1 -> 2 ease=linear
+  2s..4s camera pan 0,0 -> 40,-20 ease=linear
+"#;
+        let s0 = evaluate_source_at(cam_src, None, TimeContext::at_seconds(0.0, 4.0, 30.0), None)
+            .unwrap();
+        let s2 = evaluate_source_at(cam_src, None, TimeContext::at_seconds(2.0, 4.0, 30.0), None)
+            .unwrap();
+        let s4 = evaluate_source_at(cam_src, None, TimeContext::at_seconds(4.0, 4.0, 30.0), None)
+            .unwrap();
+
+        assert!(s0.camera.is_some());
+        let c2 = s2.camera.unwrap();
+        assert!((c2.w - 320.0).abs() < 1e-3 && (c2.h - 180.0).abs() < 1e-3);
+        assert!((c2.x - 160.0).abs() < 1e-3 && (c2.y - 90.0).abs() < 1e-3);
+
+        let c4 = s4.camera.unwrap();
+        assert!((c4.x - 200.0).abs() < 1e-3 && (c4.y - 70.0).abs() < 1e-3);
+
+        let svg2 = crate::resolve::resolve_scene(&s2);
+        assert!(svg2.contains(r#"viewBox="160 90 320 180""#));
+
+        let seq_src = r#"documentsize 1280x720
+
+sequence fps=24 audio="./score.wav"
+  shot "./a.strok" duration=3s transition=fade(0.6s,#020617)
+  shot "./b.strok" duration=4s scheme=dawn transition=crossfade(0.8s)
+"#;
+        let parsed = crate::dsl_parse::parse_file(seq_src).unwrap();
+        let seq = parsed.sequence.as_ref().expect("sequence parsed");
+        assert!((seq.fps - 24.0).abs() < 1e-6);
+        assert_eq!(seq.audio.as_deref(), Some("./score.wav"));
+        assert_eq!(seq.shots.len(), 2);
+        assert_eq!(seq.shots[1].scheme.as_deref(), Some("dawn"));
+
+        let emitted = crate::dsl_emit::emit_scene(&parsed);
+        let reparsed = crate::dsl_parse::parse_file(&emitted).unwrap();
+        let rseq = reparsed.sequence.as_ref().expect("sequence roundtripped");
+        assert_eq!(rseq.shots.len(), 2);
+        assert_eq!(rseq.audio.as_deref(), Some("./score.wav"));
     }
 }

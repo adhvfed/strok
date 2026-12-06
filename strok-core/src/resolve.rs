@@ -34,12 +34,18 @@ pub fn resolve_scene(scene: &Scene) -> String {
     }
 
     // Build final SVG: header → defs → body → close
+    let (vx, vy, vw, vh) = match scene.camera {
+        Some(c) if c.w > 0.0 && c.h > 0.0 => (c.x, c.y, c.w, c.h),
+        _ => (0.0, 0.0, w, h),
+    };
     let mut svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"{} {} {} {}\">",
         types::fmt_num(w),
         types::fmt_num(h),
-        types::fmt_num(w),
-        types::fmt_num(h),
+        types::fmt_num(vx),
+        types::fmt_num(vy),
+        types::fmt_num(vw),
+        types::fmt_num(vh),
     );
     svg.push('\n');
 

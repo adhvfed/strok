@@ -113,7 +113,42 @@ pub fn emit_scene(scene: &Scene) -> String {
                         ease_suffix
                     ));
                 }
+                crate::animate::TrackKind::Camera { prop, from, to } => {
+                    out.push_str(&format!(
+                        "  {} camera {} {} -> {}{}\n",
+                        span,
+                        prop,
+                        from.format_for(),
+                        to.format_for(),
+                        ease_suffix
+                    ));
+                }
             }
+        }
+    }
+
+    // Emit sequence block if present.
+    if let Some(seq) = &scene.sequence {
+        out.push_str(&format!("\nsequence fps={}", fmt_num(seq.fps)));
+        if let Some(audio) = &seq.audio {
+            out.push_str(&format!(" audio=\"{}\"", audio));
+        }
+        out.push('\n');
+        for shot in &seq.shots {
+            out.push_str(&format!("  shot \"{}\"", shot.path));
+            if let Some(dur) = shot.duration {
+                out.push_str(&format!(
+                    " duration={}",
+                    crate::animate::format_time_secs(dur)
+                ));
+            }
+            if shot.transition != crate::animate::Transition::Cut {
+                out.push_str(&format!(" transition={}", shot.transition));
+            }
+            if let Some(sc) = &shot.scheme {
+                out.push_str(&format!(" scheme={}", sc));
+            }
+            out.push('\n');
         }
     }
 

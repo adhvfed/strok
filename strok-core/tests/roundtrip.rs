@@ -437,6 +437,8 @@ fn scene_strategy() -> impl Strategy<Value = Scene> {
             imported_shape_names: Default::default(),
             repeat_expanded_nodes: Default::default(),
             timeline: None,
+            camera: None,
+            sequence: None,
         })
 }
 

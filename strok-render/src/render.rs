@@ -199,8 +199,29 @@ fn unpremultiply_rgba(premul: &[u8]) -> Vec<u8> {
 
 /// Inject a clean top-left timestamp badge into an SVG document string for
 /// filmstrip contact sheets so every frame is self-describing at a glance.
+/// Extract `viewBox="x y w h"` from an SVG header if present.
+fn parse_svg_viewbox(svg: &str) -> Option<(f64, f64, f64, f64)> {
+    let start = svg.find("viewBox=\"")?;
+    let rest = &svg[start + 9..];
+    let end = rest.find('"')?;
+    let mut nums = rest[..end]
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f64>().ok());
+    let x = nums.next()??;
+    let y = nums.next()??;
+    let w = nums.next()??;
+    let h = nums.next()??;
+    if w > 0.0 && h > 0.0 {
+        Some((x, y, w, h))
+    } else {
+        None
+    }
+}
+
 pub fn stamp_timestamp_badge(svg: &str, doc_w: f64, doc_h: f64, label: &str) -> String {
-    let min_dim = doc_w.min(doc_h).max(16.0);
+    let (vx, vy, vw, vh) = parse_svg_viewbox(svg).unwrap_or((0.0, 0.0, doc_w, doc_h));
+    let min_dim = vw.min(vh).max(16.0);
     let font_size = (min_dim * 0.055).clamp(2.4, 28.0);
     let pad_x = font_size * 0.65;
     let pad_y = font_size * 0.42;
@@ -209,15 +230,17 @@ pub fn stamp_timestamp_badge(svg: &str, doc_w: f64, doc_h: f64, label: &str) -> 
     let badge_w = (label.chars().count() as f64 * char_w + pad_x * 2.0).max(font_size * 2.5);
     let badge_h = font_size + pad_y * 2.0;
     let rx = badge_h * 0.28;
-    let text_x = margin + pad_x;
-    let text_y = margin + pad_y + font_size * 0.82;
+    let bx = vx + margin;
+    let by = vy + margin;
+    let text_x = bx + pad_x;
+    let text_y = by + pad_y + font_size * 0.82;
     let stroke_w = (font_size * 0.06).clamp(0.25, 1.5);
     let escaped = escape_xml_text(label);
 
     let overlay = format!(
         concat!(
             "<g id=\"strok-filmstrip-badge\">",
-            "<rect x=\"{margin:.2}\" y=\"{margin:.2}\" width=\"{badge_w:.2}\" height=\"{badge_h:.2}\" ",
+            "<rect x=\"{bx:.2}\" y=\"{by:.2}\" width=\"{badge_w:.2}\" height=\"{badge_h:.2}\" ",
             "rx=\"{rx:.2}\" fill=\"#090d18\" fill-opacity=\"0.80\" ",
             "stroke=\"#ffffff\" stroke-opacity=\"0.24\" stroke-width=\"{stroke_w:.2}\"/>",
             "<text x=\"{text_x:.2}\" y=\"{text_y:.2}\" fill=\"#f8fafc\" ",
@@ -225,7 +248,8 @@ pub fn stamp_timestamp_badge(svg: &str, doc_w: f64, doc_h: f64, label: &str) -> 
             "font-size=\"{font_size:.2}\" font-weight=\"600\">{escaped}</text>",
             "</g>"
         ),
-        margin = margin,
+        bx = bx,
+        by = by,
         badge_w = badge_w,
         badge_h = badge_h,
         rx = rx,

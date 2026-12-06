@@ -460,6 +460,8 @@ fn run() -> Result<()> {
                                     imported_shape_names: Default::default(),
                                     repeat_expanded_nodes: Default::default(),
                                     timeline: None,
+                                    camera: None,
+                                    sequence: None,
                                 };
                                 let out = dsl_emit::emit_scene(&single_scene);
                                 // Strip documentsize line
@@ -569,21 +571,34 @@ fn run() -> Result<()> {
                             .with_context(|| format!("invalid --at timestamp '{}'", at_str))?;
                         let text = std::fs::read_to_string(path)
                             .with_context(|| format!("failed to read '{}'", file))?;
-                        let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
-                        let scene = strok_core::animate::evaluate_source_at(
-                            &text,
-                            Some(path),
-                            tc,
-                            scheme.as_deref(),
-                        )?;
-                        let png = render_one(
-                            &scene,
-                            None,
-                            node.as_deref(),
-                            &opts,
-                            *annotate,
-                            outline.as_ref(),
-                        )?;
+                        let parsed_check = dsl_parse::parse_file_with_path(&text, path)?;
+                        let png = if parsed_check.sequence.is_some() {
+                            let anim_opts = animate::AnimateOptions {
+                                width: *width,
+                                height: *height,
+                                background: bg.clone(),
+                                color: color.clone(),
+                                scheme: scheme.clone(),
+                                ..Default::default()
+                            };
+                            animate::render_sequence_frame_at(&text, Some(path), t, &anim_opts)?
+                        } else {
+                            let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                            let scene = strok_core::animate::evaluate_source_at(
+                                &text,
+                                Some(path),
+                                tc,
+                                scheme.as_deref(),
+                            )?;
+                            render_one(
+                                &scene,
+                                None,
+                                node.as_deref(),
+                                &opts,
+                                *annotate,
+                                outline.as_ref(),
+                            )?
+                        };
                         match out {
                             Some(p) => {
                                 std::fs::write(p, &png)?;
@@ -685,6 +700,7 @@ fn run() -> Result<()> {
                     columns,
                     frames_dir,
                     workers,
+                    audio,
                 } => {
                     let text = std::fs::read_to_string(path)
                         .with_context(|| format!("failed to read '{}'", file))?;
@@ -705,6 +721,7 @@ fn run() -> Result<()> {
                         scheme: scheme.clone(),
                         crf: *crf,
                         workers: *workers,
+                        audio: audio.as_ref().map(std::path::PathBuf::from),
                     };
 
                     if let Some(frame_count) = filmstrip {

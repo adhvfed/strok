@@ -361,31 +361,65 @@ impl ExprParser<'_> {
         // Consume '$'
         self.pos += 1;
         let start = self.pos;
-        while matches!(self.peek(), Some(c) if c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            self.pos += 1;
+
+        // Scan maximal kebab-case identifier, stopping before '-' unless
+        // immediately followed by an ASCII letter (so `$t-1.1`, `$moon_y-7`,
+        // `$a-$b`, and `$x-(1+2)` always parse '-' as subtraction).
+        let mut scan = start;
+        let mut boundaries: Vec<usize> = Vec::new();
+        while scan < self.chars.len() {
+            let c = self.chars[scan];
+            if c.is_ascii_alphanumeric() || c == '_' {
+                scan += 1;
+            } else if c == '-' {
+                boundaries.push(scan);
+                let next_is_letter = self
+                    .chars
+                    .get(scan + 1)
+                    .is_some_and(|nc| nc.is_ascii_alphabetic());
+                if next_is_letter {
+                    scan += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
+        boundaries.push(scan);
+
+        // Prefer the longest hyphen-delimited prefix that resolves in `env`, so
+        // both kebab-case vars (`$card-width-5` -> `card-width - 5`) and compact
+        // subtractions (`$t-sin($p)` -> `t - sin(p)`) work without parens.
+        for &end in boundaries.iter().rev() {
+            if end == start {
+                continue;
+            }
+            let cand: String = self.chars[start..end].iter().collect();
+            if let Some(v) = self.env.get(&cand) {
+                self.pos = end;
+                return Ok(v);
+            }
+        }
+
+        self.pos = scan;
         let name: String = self.chars[start..self.pos].iter().collect();
         if name.is_empty() {
             return Err(StrokError::ParseError(
                 "expected a name after '$' in expression".to_string(),
             ));
         }
-        match self.env.get(&name) {
-            Some(v) => Ok(v),
-            None => {
-                let known = self.env.names();
-                let known_refs: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
-                let mut msg = format!("unknown name '${}' in expression", name);
-                if let Some(s) = suggest(&name, &known_refs) {
-                    msg.push_str(&format!(" (did you mean `${}`?)", s));
-                } else if known_refs.is_empty() {
-                    msg.push_str(" (no names are in scope)");
-                } else {
-                    msg.push_str(&format!(" (known: {})", known.join(", ")));
-                }
-                Err(StrokError::ParseError(msg))
-            }
+        let known = self.env.names();
+        let known_refs: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
+        let mut msg = format!("unknown name '${}' in expression", name);
+        if let Some(s) = suggest(&name, &known_refs) {
+            msg.push_str(&format!(" (did you mean `${}`?)", s));
+        } else if known_refs.is_empty() {
+            msg.push_str(" (no names are in scope)");
+        } else {
+            msg.push_str(&format!(" (known: {})", known.join(", ")));
         }
+        Err(StrokError::ParseError(msg))
     }
 }
 
@@ -680,5 +714,21 @@ mod tests {
         assert!(eval_scalar("40+", &Env::new()).is_err());
         assert!(eval_scalar("(40", &Env::new()).is_err());
         assert!(eval_scalar("40)", &Env::new()).is_err());
+    }
+
+    #[test]
+    fn subtraction_after_var_works_with_and_without_kebab_names() {
+        let mut env = Env::with_time(TimeContext::at_seconds(2.5, 5.0, 30.0));
+        env.set("moon_y", 92.0);
+        env.set("a", 10.0);
+        env.set("b", 3.0);
+        env.set("card-width", 40.0);
+
+        assert!((eval_scalar("$t-1.1", &env).unwrap() - 1.4).abs() < 1e-9);
+        assert!((eval_scalar("$moon_y-7", &env).unwrap() - 85.0).abs() < 1e-9);
+        assert!((eval_scalar("$a-$b", &env).unwrap() - 7.0).abs() < 1e-9);
+        assert!((eval_scalar("$card-width-5", &env).unwrap() - 35.0).abs() < 1e-9);
+        assert!((eval_scalar("$t-sin(0)", &env).unwrap() - 2.5).abs() < 1e-9);
+        assert!((eval_scalar("$card-width-sin(0)", &env).unwrap() - 40.0).abs() < 1e-9);
     }
 }

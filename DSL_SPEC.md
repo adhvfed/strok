@@ -983,3 +983,38 @@ Track kinds:
 Easing curves: `linear`, `in`, `out`, `in-out`, `in-quad`, `out-quad`,
 `in-out-quad`, `in-cubic`, `out-cubic`, `in-out-cubic`, `in-sine`, `out-sine`,
 `in-out-sine`, `out-back`, `in-out-back`, `out-bounce`, `out-elastic`, `spring`.
+
+### 3. Virtual `camera` tracks
+
+Animate the viewport (`viewBox`) smoothly without transforming every element:
+
+```strok
+timeline duration=5s fps=30
+  0s..5s camera view 0,0,640,360 -> 140,40,360,202.5 ease=in-out-sine
+  0s..3s camera zoom 1 -> 1.4 ease=in-out
+  2s..5s camera pan 0,0 -> 60,-20 ease=in-out-cubic
+```
+
+`camera view` animates the base `(x, y, w, h)` rectangle; `camera zoom` zooms
+about the view center; `camera pan` shifts `(x, y)`. All three compose cleanly.
+
+### 4. Multi-file imports & `sequence` movies
+
+`use "./shared/palette.strok"` imports `palette` tokens, `scheme` blocks,
+`component` definitions, and `shape` definitions (with local definitions taking
+precedence and diamond imports supported). Time variables (`$t`, `$p`, …) flow
+into imported files.
+
+Assemble multi-shot movies with a top-level `sequence` block:
+
+```strok
+documentsize 1280x720
+
+sequence fps=30 audio="./audio/score.wav"
+  shot "./shots/01_intro.strok" transition=fade(0.8s,#050816)
+  shot "./shots/02_main.strok" duration=5s transition=crossfade(0.9s)
+  shot "./shots/03_outro.strok" scheme=dawn transition=wipe-right(0.6s)
+```
+
+Supported shot transitions: `cut`, `fade(<dur>[,<#color>])`,
+`crossfade(<dur>)`, `wipe-left(<dur>)`, `wipe-right(<dur>)`.

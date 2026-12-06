@@ -9,7 +9,8 @@ use crate::shape::*;
 use crate::types::*;
 
 use crate::animate::{
-    parse_time_secs, AnimProp, AnimValue, Easing, TimeContext, Timeline, Track, TrackKind,
+    parse_time_secs, AnimProp, AnimValue, CameraProp, CameraValue, Easing, Sequence, Shot,
+    TimeContext, Timeline, Track, TrackKind, Transition,
 };
 use crate::diagnostics::{suggest, Diagnostic};
 use crate::expr::{eval_scalar, Env};
@@ -41,6 +42,7 @@ const TOP_LEVEL_KEYWORDS: &[&str] = &[
     "component",
     "instance",
     "timeline",
+    "sequence",
 ];
 
 /// Valid operations inside a `shape` block (for suggestions, E3.1).
@@ -125,16 +127,18 @@ pub fn parse_file_with_path_at(input: &str, file_path: &Path, time: TimeContext)
         .unwrap_or_else(|_| file_path.to_path_buf());
     let mut visited = HashSet::new();
     visited.insert(canonical.clone());
-    resolve_imports(&mut scene, file_path, &mut visited)?;
+    resolve_imports(&mut scene, file_path, &mut visited, time)?;
 
     Ok(scene)
 }
 
-/// Resolve all `use` imports, merging imported shapes into the scene.
+/// Resolve all `use` imports, merging imported shapes, components, palette
+/// tokens, and colorschemes into the scene (local definitions take precedence).
 fn resolve_imports(
     scene: &mut Scene,
     current_file: &Path,
     visited: &mut HashSet<PathBuf>,
+    time: TimeContext,
 ) -> Result<()> {
     let base_dir = current_file.parent().unwrap_or(Path::new("."));
 
@@ -154,9 +158,9 @@ fn resolve_imports(
 
             // Std modules are self-contained (no further imports), but reuse
             // the same recursive resolver for consistency/future-proofing.
-            let mut imported_scene = parse_file(source)?;
+            let mut imported_scene = parse_file_at(source, time)?;
             let marker = PathBuf::from(format!("std::{}", module_name));
-            resolve_imports(&mut imported_scene, &marker, visited)?;
+            resolve_imports(&mut imported_scene, &marker, visited, time)?;
 
             for mut shape in imported_scene.shapes {
                 if let Some(ns) = &import.namespace {
@@ -186,18 +190,52 @@ fn resolve_imports(
             StrokError::ParseError(format!("cannot read import '{}': {}", import.path, e))
         })?;
 
-        let mut imported_scene = parse_file(&content)?;
-        resolve_imports(&mut imported_scene, &canonical, visited)?;
+        let mut imported_scene = parse_file_at(&content, time)?;
+        resolve_imports(&mut imported_scene, &canonical, visited, time)?;
+        // Allow diamond imports (e.g. shot -> assets -> palette AND shot -> palette).
+        visited.remove(&canonical);
 
-        // Merge shapes (not nodes) from imported scene
+        // Merge shapes (not nodes) from imported scene.
         for mut shape in imported_scene.shapes {
             if let Some(ns) = &import.namespace {
                 shape.name = format!("{}.{}", ns, shape.name);
             }
-            // Only add if not already defined
             if !scene.shapes.iter().any(|s| s.name == shape.name) {
                 scene.imported_shape_names.insert(shape.name.clone());
                 scene.shapes.push(shape);
+            }
+        }
+
+        // Merge components (local definitions take precedence).
+        for mut comp in imported_scene.components {
+            if let Some(ns) = &import.namespace {
+                comp.name = format!("{}.{}", ns, comp.name);
+            }
+            if !scene.components.iter().any(|c| c.name == comp.name) {
+                scene.components.push(comp);
+            }
+        }
+
+        // Merge palette tokens and colorschemes (local definitions take precedence).
+        for (tok_name, tok_val) in imported_scene.palette.tokens {
+            if !scene.palette.tokens.iter().any(|(n, _)| n == &tok_name) {
+                scene.palette.tokens.push((tok_name, tok_val));
+            }
+        }
+        for imp_scheme in imported_scene.palette.schemes {
+            if let Some(existing) = scene
+                .palette
+                .schemes
+                .iter_mut()
+                .find(|s| s.name == imp_scheme.name)
+            {
+                for (tok_name, tok_val) in imp_scheme.tokens {
+                    if !existing.tokens.iter().any(|(n, _)| n == &tok_name) {
+                        existing.tokens.push((tok_name, tok_val));
+                    }
+                }
+            } else {
+                scene.palette.schemes.push(imp_scheme);
             }
         }
     }
@@ -621,6 +659,18 @@ impl LineParser {
                 }
                 let timeline = parse_timeline_block(&line, &body, &self.env)?;
                 scene.timeline = Some(timeline);
+            }
+            "sequence" => {
+                let line = self.advance().clone();
+                let body = self.collect_body(base_indent);
+                if scene.sequence.is_some() {
+                    return Err(parse_err(
+                        &line,
+                        "duplicate sequence block (only one sequence per document is supported)",
+                    ));
+                }
+                let sequence = parse_sequence_block(&line, &body)?;
+                scene.sequence = Some(sequence);
             }
             "unlink" | "reorder" => {
                 self.advance();
@@ -2610,6 +2660,12 @@ fn parse_timeline_track(line: &Line, env: &Env) -> Result<Track> {
             from: (*from).to_string(),
             to: (*to).to_string(),
         },
+        ["camera", prop_raw, from_raw, "->", to_raw] => {
+            let prop = CameraProp::parse(prop_raw).map_err(|e| parse_err(line, &format!("{e}")))?;
+            let from = parse_camera_endpoint(line, prop, from_raw, env)?;
+            let to = parse_camera_endpoint(line, prop, to_raw, env)?;
+            TrackKind::Camera { prop, from, to }
+        }
         ["token", raw_name, from, "->", to] => {
             let token = raw_name.strip_prefix('$').unwrap_or(raw_name).to_string();
             let from_hex = match Color::parse(from)? {
@@ -2697,6 +2753,141 @@ fn parse_anim_endpoint(line: &Line, prop: AnimProp, raw: &str, env: &Env) -> Res
             AnimValue::parse_for(prop, raw).map_err(|e| parse_err(line, &format!("{e}")))
         }
     }
+}
+
+fn parse_camera_endpoint(
+    line: &Line,
+    prop: CameraProp,
+    raw: &str,
+    env: &Env,
+) -> Result<CameraValue> {
+    if let Ok(v) = CameraValue::parse_for(prop, raw) {
+        return Ok(v);
+    }
+    match prop {
+        CameraProp::View => {
+            // Split on top-level commas into 4 scalar expressions.
+            let mut parts: Vec<&str> = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (idx, ch) in raw.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        parts.push(&raw[start..idx]);
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(&raw[start..]);
+            if parts.len() != 4 {
+                return Err(parse_err(
+                    line,
+                    &format!("camera view expects x,y,w,h, got '{}'", raw),
+                ));
+            }
+            Ok(CameraValue::Rect(
+                eval_scalar_l(line, parts[0], env)?,
+                eval_scalar_l(line, parts[1], env)?,
+                eval_scalar_l(line, parts[2], env)?,
+                eval_scalar_l(line, parts[3], env)?,
+            ))
+        }
+        CameraProp::Zoom => {
+            let z = eval_scalar_l(line, raw, env)?;
+            if z <= 0.0 || !z.is_finite() {
+                return Err(parse_err(line, "camera zoom must be greater than 0"));
+            }
+            Ok(CameraValue::Scalar(z))
+        }
+        CameraProp::Pan => {
+            let (dx, dy) = eval_coord(line, raw, env)?;
+            Ok(CameraValue::Pair(dx, dy))
+        }
+    }
+}
+
+/// Parse a top-level `sequence [fps=30] [audio="score.wav"]` movie block.
+fn parse_sequence_block(line: &Line, body: &[Line]) -> Result<Sequence> {
+    let attrs = parse_kv_attrs(&line.tokens[1..]);
+    let fps = match attrs.get("fps") {
+        Some(raw) => {
+            let f: f64 = raw
+                .parse()
+                .map_err(|_| parse_err(line, &format!("invalid sequence fps '{}'", raw)))?;
+            if f <= 0.0 || !f.is_finite() {
+                return Err(parse_err(line, "sequence fps must be greater than 0"));
+            }
+            f
+        }
+        None => 30.0,
+    };
+    let audio = match attrs.get("audio") {
+        Some(raw) => Some(unquote_string_value(line, raw)?),
+        None => None,
+    };
+
+    let mut shots = Vec::new();
+    for body_line in body {
+        if body_line.tokens.is_empty() {
+            continue;
+        }
+        if let Some(d) = slash_comment_diag(body_line) {
+            return Err(StrokError::ParseDiagnostics(vec![d]));
+        }
+        if body_line.tokens[0] != "shot" {
+            return Err(parse_err(
+                body_line,
+                &format!(
+                    r#"unexpected '{}' inside sequence block (expected `shot "<path>" ...`)"#,
+                    body_line.tokens[0]
+                ),
+            ));
+        }
+        if body_line.tokens.len() < 2 {
+            return Err(parse_err(
+                body_line,
+                r#"shot requires a .strok file path (e.g. `shot "./shots/01.strok" duration=4s`)"#,
+            ));
+        }
+        let path = unquote_string_value(body_line, &body_line.tokens[1])?;
+        let shot_attrs = parse_kv_attrs(&body_line.tokens[2..]);
+        let duration = match shot_attrs.get("duration") {
+            Some(raw) => {
+                let d = parse_time_secs(raw)
+                    .map_err(|e| parse_err(body_line, &format!("invalid shot duration: {e}")))?;
+                if d <= 0.0 || !d.is_finite() {
+                    return Err(parse_err(body_line, "shot duration must be greater than 0"));
+                }
+                Some(d)
+            }
+            None => None,
+        };
+        let transition = match shot_attrs.get("transition") {
+            Some(raw) => {
+                Transition::parse(raw).map_err(|e| parse_err(body_line, &format!("{e}")))?
+            }
+            None => Transition::Cut,
+        };
+        let scheme = shot_attrs.get("scheme").cloned();
+        shots.push(Shot {
+            path,
+            duration,
+            transition,
+            scheme,
+        });
+    }
+
+    if shots.is_empty() {
+        return Err(parse_err(
+            line,
+            "sequence block requires at least one `shot` line",
+        ));
+    }
+
+    Ok(Sequence { fps, audio, shots })
 }
 
 /// Evaluate a `rotation=` value: plain `N` / `Ndeg` fast-path through

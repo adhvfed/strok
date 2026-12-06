@@ -265,6 +265,8 @@ pub struct Scene {
     pub repeat_expanded_nodes: RepeatProvenance,
     /// Optional animation timeline (`timeline duration=... fps=...`).
     pub timeline: Option<crate::animate::Timeline>,
+    pub camera: Option<crate::animate::CameraView>,
+    pub sequence: Option<crate::animate::Sequence>,
 }
 
 impl Scene {
@@ -282,6 +284,8 @@ impl Scene {
             imported_shape_names: std::collections::BTreeSet::new(),
             repeat_expanded_nodes: RepeatProvenance::default(),
             timeline: None,
+            camera: None,
+            sequence: None,
         }
     }
 
@@ -607,6 +611,8 @@ mod tests {
             imported_shape_names: Default::default(),
             repeat_expanded_nodes: Default::default(),
             timeline: None,
+            camera: None,
+            sequence: None,
             nodes: vec![SceneNode::Group(Group {
                 name: "bloom".to_string(),
                 children: vec![SceneNode::Place(Place {

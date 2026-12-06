@@ -2303,3 +2303,127 @@ timeline duration=1s fps=10
     cleanup(&mp4);
     let _ = std::fs::remove_dir_all(&frames_dir);
 }
+
+#[test]
+fn sequence_multifile_diamond_imports_camera_and_transitions() {
+    let dir = temp_path("seq_movie");
+    std::fs::create_dir_all(dir.join("shared")).unwrap();
+    std::fs::create_dir_all(dir.join("shots")).unwrap();
+
+    // Shared palette + scheme
+    std::fs::write(
+        dir.join("shared/palette.strok"),
+        r#"documentsize 320x180
+
+palette
+  sky #0b1224
+  accent #38bdf8
+
+scheme dawn
+  sky #fb923c
+  accent #fef08a
+"#,
+    )
+    .unwrap();
+
+    // Shared props importing palette (creates diamond import with shot)
+    std::fs::write(
+        dir.join("shared/props.strok"),
+        r#"documentsize 320x180
+use "./palette.strok"
+
+shape backdrop template=rectangle
+  fill $sky
+
+shape orb template=ellipse
+  fill $accent
+"#,
+    )
+    .unwrap();
+
+    // Shot 1: imports BOTH palette and props, animates camera zoom + compact subtraction expr
+    std::fs::write(
+        dir.join("shots/s1.strok"),
+        r#"documentsize 320x180
+use "../shared/palette.strok"
+use "../shared/props.strok"
+
+place bg shape=backdrop at=0,0 size=320x180
+place sun shape=orb at=160-$t*20,90 size=40x40
+
+timeline duration=1s fps=10
+  0s..1s camera zoom 1 -> 1.4 ease=in-out
+"#,
+    )
+    .unwrap();
+
+    // Shot 2: uses scheme morph from shared palette
+    std::fs::write(
+        dir.join("shots/s2.strok"),
+        r#"documentsize 320x180
+use "../shared/props.strok"
+
+place bg shape=backdrop at=0,0 size=320x180
+place sun shape=orb at=160,90 size=56x56
+
+timeline duration=1s fps=10
+  0s..1s scheme base -> dawn ease=linear
+"#,
+    )
+    .unwrap();
+
+    // Master sequence with crossfade + fade
+    let movie_path = dir.join("movie.strok");
+    std::fs::write(
+        &movie_path,
+        r#"documentsize 320x180
+
+sequence fps=10
+  shot "./shots/s1.strok" transition=fade(0.2s)
+  shot "./shots/s2.strok" transition=crossfade(0.3s)
+"#,
+    )
+    .unwrap();
+
+    // 1. Sequence filmstrip
+    let strip = dir.join("strip.png");
+    let res = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&movie_path)
+        .args([
+            "animate",
+            "--filmstrip",
+            "6",
+            "--out",
+            strip.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run sequence filmstrip");
+    assert!(
+        res.status.success(),
+        "sequence filmstrip failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(std::fs::read(&strip)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 2. render --at during crossfade transition
+    let mid = dir.join("mid.png");
+    let res_mid = Command::new(env!("CARGO_BIN_EXE_strok"))
+        .arg("-f")
+        .arg(&movie_path)
+        .args(["render", "--at", "0.85s", "--out", mid.to_str().unwrap()])
+        .output()
+        .expect("run sequence render --at");
+    assert!(
+        res_mid.status.success(),
+        "sequence render --at failed: {}",
+        String::from_utf8_lossy(&res_mid.stderr)
+    );
+    assert!(std::fs::read(&mid)
+        .unwrap()
+        .starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1307,3 +1307,8 @@ strok -f scene.strok animate --frames-dir ./frames
 MCP exposes the same loop directly: `render` accepts optional `at` (e.g.
 `"2.5s"`), `filmstrip` returns an inline timestamped contact-sheet PNG, and
 `animate` renders `.mp4`/`.webm`/`.gif`/`.mov` to `out` and returns metadata.
+
+Multi-shot `sequence` files work with `animate`, `animate --filmstrip`, and
+`render --at` identically to single-shot timelines. Optional audio tracks
+declared via `sequence audio="..."` (or `--audio path.wav` on the CLI / MCP
+`animate`) are muxed automatically into `.mp4`, `.mov`, and `.webm` exports.

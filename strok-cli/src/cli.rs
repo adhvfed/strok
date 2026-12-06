@@ -692,6 +692,9 @@ Examples:
         /// Parallel render worker threads (default: available CPU cores)
         #[arg(long)]
         workers: Option<usize>,
+        /// Audio file (.wav, .mp3, .m4a, .ogg) to mux into the video (overrides sequence audio=)
+        #[arg(long, value_name = "FILE")]
+        audio: Option<String>,
     },
 
     /// Batch-render every .strok in a directory (for icon sets)

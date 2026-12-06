@@ -369,6 +369,7 @@ pub fn tool_catalog() -> Vec<Json> {
                     ("color", str_prop("Concrete color substituted for currentColor.")),
                     ("scheme", str_prop("Override colorscheme (disables timeline scheme morph tracks when set).")),
                     ("crf", int_prop("Video quality factor (lower = higher quality; default 18 for mp4, 28 for webm).")),
+                    ("audio", str_prop("Optional audio track path (.wav, .mp3, .m4a, .aac) to mux into the video.")),
                 ],
                 &["out"],
             ),
@@ -575,15 +576,31 @@ fn dispatch_tool(name: &str, args: &Json) -> Result<Vec<Json>, String> {
                 let t = strok_core::animate::parse_time_secs(&at_str)
                     .map_err(|e| format!("invalid 'at' timestamp '{}': {e}", at_str))?;
                 let (source, file_path) = load_source_input(&input)?;
-                let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
-                let scene = strok_core::animate::evaluate_source_at(
-                    &source,
-                    file_path.as_deref(),
-                    tc,
-                    arg_str(args, "scheme").as_deref(),
-                )
+                let parsed_check = match file_path.as_deref() {
+                    Some(p) => strok_core::dsl_parse::parse_file_with_path(&source, p),
+                    None => strok_core::dsl_parse::parse_file(&source),
+                }
                 .map_err(|e| strok_error_text(&e))?;
-                render_evaluated_scene(args, &scene)?
+                if parsed_check.sequence.is_some() {
+                    let anim_opts = animate_options_from_args(args)?;
+                    crate::animate::render_sequence_frame_at(
+                        &source,
+                        file_path.as_deref(),
+                        t,
+                        &anim_opts,
+                    )
+                    .map_err(|e| format!("{:#}", e))?
+                } else {
+                    let tc = strok_core::animate::TimeContext::at_seconds(t, 0.0, 30.0);
+                    let scene = strok_core::animate::evaluate_source_at(
+                        &source,
+                        file_path.as_deref(),
+                        tc,
+                        arg_str(args, "scheme").as_deref(),
+                    )
+                    .map_err(|e| strok_error_text(&e))?;
+                    render_evaluated_scene(args, &scene)?
+                }
             } else {
                 let scene = scene_for(&input)?;
                 render_scene(args, &scene)?
@@ -802,6 +819,7 @@ fn animate_options_from_args(args: &Json) -> Result<crate::animate::AnimateOptio
         scheme: arg_str(args, "scheme"),
         crf: arg_int(args, "crf").map(|c| c.min(63) as u8),
         workers: None,
+        audio: arg_str(args, "audio").map(PathBuf::from),
     })
 }
 
